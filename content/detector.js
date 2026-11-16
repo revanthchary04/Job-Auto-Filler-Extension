@@ -47,8 +47,62 @@ var OriginFillDetector = (() => {
     if (isHost('taleo.net')) {
       return { type: OriginFillPortals.TALEO, confidence: OriginFillConfidence.MEDIUM };
     }
+    // Other known platforms use the generic adapter, under their own name
+    if (platformName(url)) {
+      return { type: OriginFillPortals.GENERIC, confidence: OriginFillConfidence.MEDIUM };
+    }
 
     return null;
+  }
+
+  /**
+   * The job platform a page belongs to ("Ashby", "SmartRecruiters"), or '' for any other site.
+   * @param {string} [url]
+   * @returns {string}
+   */
+  function platformName(url = window.location.href) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (e) {
+      return '';
+    }
+    const host = parsed.hostname.toLowerCase();
+    const platform = OriginFillPlatforms.find(p =>
+      p.hosts.some(h => host === h || host.endsWith(`.${h}`)) && (!p.path || p.path.test(parsed.pathname)));
+    return platform ? platform.name : '';
+  }
+
+  /**
+   * Whether the page holds a job application form (not a job search box or a newsletter
+   * sign-up): a résumé upload, or an email box with a name or phone box, on a page about jobs.
+   * Once a site has shown one, its later steps count too (they may only ask questions).
+   * @returns {boolean}
+   */
+  function looksLikeApplication() {
+    const controls = OriginFillDom.deepQueryAll(document, 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea')
+      .filter(el => !el.closest('#originfill-panel-host') && (el.type === 'file' || isVisible(el)));
+    if (controls.length === 0) return false;
+
+    const remembered = (() => {
+      try { return sessionStorage.getItem('originfill_application') === window.location.host; } catch (e) { return false; }
+    })();
+    if (remembered) return true;
+
+    const describe = (el) => `${el.name || ''} ${el.id || ''} ${el.getAttribute('autocomplete') || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''} ${getInputLabel(el)}`.toLowerCase();
+    const words = controls.slice(0, 60).map(describe);
+    let signals = 0;
+    if (controls.some(el => el.type === 'file') || words.some(w => /\b(resume|résumé|cv)\b/.test(w))) signals += 2;
+    if (controls.some(el => el.type === 'email') || words.some(w => /\be-?mail\b/.test(w))) signals++;
+    if (words.some(w => /\b(first|last|full|given|family|legal)[\s_-]*name\b|^\s*name\b/.test(w))) signals++;
+    if (controls.some(el => el.type === 'tel') || words.some(w => /\b(phone|mobile)\b/.test(w))) signals++;
+    if (/\b(apply|application|career|careers|job|jobs|recruit\w*|candidate|hiring|vacanc\w*)\b/i.test(`${window.location.href} ${document.title}`)) signals++;
+
+    const isApplication = signals >= 3 && controls.length >= 3;
+    if (isApplication) {
+      try { sessionStorage.setItem('originfill_application', window.location.host); } catch (e) { /* storage blocked */ }
+    }
+    return isApplication;
   }
 
   // ─── DOM-Based Confirmation ────────────────────────────────────
@@ -273,23 +327,27 @@ var OriginFillDetector = (() => {
    * @returns {string}
    */
   function getInputLabel(input) {
+    // "✱" and "∗" are required markers too (Lever)
     const clean = (text) => (text || '')
-      .replace(/\*/g, ' ')
+      .replace(/[*✱∗]/g, ' ')
       .replace(/\s+/g, ' ')
       .replace(/[\s:]+$/, '')
       .trim();
+    // Labels can sit inside a shadow root along with their input (web components)
+    const root = input.getRootNode && input.getRootNode().querySelector ? input.getRootNode() : document;
 
     // 1. Explicit <label for="...">
     if (input.id) {
-      const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
-      if (label && clean(label.textContent)) return clean(label.textContent);
+      const label = root.querySelector(`label[for="${CSS.escape(input.id)}"]`) ||
+        (root !== document ? document.querySelector(`label[for="${CSS.escape(input.id)}"]`) : null);
+      if (label && clean(shownText(label) || label.textContent)) return clean(shownText(label) || label.textContent);
     }
 
     // 2. aria-labelledby (may reference several elements)
     const ariaLabelledBy = input.getAttribute('aria-labelledby');
     if (ariaLabelledBy) {
       const text = ariaLabelledBy.split(/\s+/)
-        .map(id => document.getElementById(id))
+        .map(id => (root.getElementById ? root.getElementById(id) : null) || document.getElementById(id))
         .filter(el => el && el !== input)
         .map(el => el.textContent)
         .join(' ');
@@ -299,10 +357,8 @@ var OriginFillDetector = (() => {
     // 3. Parent <label>
     const parentLabel = input.closest('label');
     if (parentLabel) {
-      // Clone and remove the input to get just the label text
-      const clone = parentLabel.cloneNode(true);
-      clone.querySelectorAll('input, select, textarea').forEach(el => el.remove());
-      if (clean(clone.textContent)) return clean(clone.textContent);
+      const text = shownText(parentLabel, 'input, select, textarea');
+      if (clean(text)) return clean(text);
     }
 
     // 4. aria-label
@@ -341,23 +397,50 @@ var OriginFillDetector = (() => {
    * linking them. Walk up while the container holds no other field and use its text.
    */
   function nearbyText(input, clean) {
-    let node = input.parentElement;
+    let node = parentOf(input);
     for (let depth = 0; node && node !== document.body && depth < 5; depth++) {
       const others = Array.from(node.querySelectorAll(FORM_CONTROLS)).filter(c =>
         c !== input && !(input.type === 'radio' && c.type === 'radio' && c.name === input.name));
       if (others.length > 0) break;
 
-      const clone = node.cloneNode(true);
-      clone.querySelectorAll(
+      const text = clean(shownText(node,
         'input, select, textarea, button, option, script, style, [aria-hidden="true"], ' +
-        '.iti__flag-container, .flag-container, .select2-container, .chosen-container, .selectize-control'
-      ).forEach(el => el.remove());
-      const text = clean(clone.textContent);
+        '.iti__flag-container, .flag-container, .select2-container, .chosen-container, .selectize-control'));
       if (text && !NOT_A_LABEL.test(text)) return text.slice(0, 200);
 
-      node = node.parentElement;
+      node = parentOf(node);
     }
     return '';
+  }
+
+  /** The parent element, stepping out of a shadow root to its host. */
+  function parentOf(node) {
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode && node.getRootNode();
+    return root && root.host ? root.host : null;
+  }
+
+  /**
+   * The text of an element as it's shown: hidden parts (error messages, an empty dropdown's
+   * "No location found") and anything matching `skip` are left out.
+   * @param {Element} root
+   * @param {string} [skip] - Selector of parts to leave out
+   * @returns {string}
+   */
+  function shownText(root, skip) {
+    const parts = [];
+    const walk = (node) => {
+      if (node.nodeType === 3) {
+        parts.push(node.textContent);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      // Icons carry fallback text ("SVGs not supported by this browser")
+      if (node !== root && (/^(svg|noscript|object|template)$/i.test(node.tagName) || (skip && node.matches(skip)) || !OriginFillDom.isVisible(node))) return;
+      node.childNodes.forEach(walk);
+    };
+    walk(root);
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
 
   /**
@@ -453,7 +536,7 @@ var OriginFillDetector = (() => {
       [OriginFillPortals.LEVER]: 'Lever',
       [OriginFillPortals.ICIMS]: 'iCIMS',
       [OriginFillPortals.TALEO]: 'Taleo',
-      [OriginFillPortals.GENERIC]: 'Generic Portal',
+      [OriginFillPortals.GENERIC]: platformName() || 'Job Form',
       [OriginFillPortals.NONE]: 'No Portal'
     };
     return names[type] || 'Unknown';
@@ -464,7 +547,10 @@ var OriginFillDetector = (() => {
     detect,
     getLastDetection,
     getPortalDisplayName,
+    platformName,
+    looksLikeApplication,
     getInputLabel,
+    shownText,
     isVisible,
 
     // Exposed for on-demand generic detection via chrome.scripting

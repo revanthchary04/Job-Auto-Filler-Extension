@@ -68,6 +68,10 @@
         getState().then(sendResponse, err => sendResponse({ error: err.message }));
         return true;
 
+      case OriginFillMessages.DESCRIBE_FIELDS:
+        describeFields().then(sendResponse, err => sendResponse({ error: err.message }));
+        return true;
+
       case OriginFillMessages.FILL_ALL:
       case OriginFillMessages.FILL_SECTION:
         startFill(data?.section || OriginFillSections.ALL, data?.fillDelay)
@@ -172,6 +176,7 @@
     return {
       ...detection,
       portalType: detection.type,
+      platformName: OriginFillDetector.platformName(),
       pageName: pageInfo?.pageName || detection.pageName,
       pageNumber: pageInfo?.pageNumber || detection.pageNumber || 1,
       totalPages: pageInfo?.totalPages || detection.totalPages || 1,
@@ -183,6 +188,21 @@
         savedAt: recovery.savedAt,
         timedOut: !!recovery.timedOut
       } : null
+    };
+  }
+
+  /**
+   * A dry run of the fill: what OriginFill sees on this page and what it would put in each
+   * field. Reads only.
+   */
+  async function describeFields() {
+    await loadState();
+    detection = OriginFillDetector.detect();
+    const portalType = detection.type === OriginFillPortals.NONE ? OriginFillPortals.GENERIC : detection.type;
+    return {
+      portalType,
+      portalName: OriginFillDetector.getPortalDisplayName(portalType),
+      fields: OriginFillFiller.describeFields(activeProfile || {}, portalType)
     };
   }
 
@@ -330,6 +350,9 @@
     if (detection.type === OriginFillPortals.WORKDAY) {
       eligible = eligible && OriginFillDetector.isWorkdayApplication() &&
         !/\b(sign\s*in|create\s+account|review)\b/i.test(pageInfo.pageName || '');
+    } else {
+      // Not on job searches, sign-ups or newsletter boxes: only application forms
+      eligible = eligible && OriginFillDetector.looksLikeApplication();
     }
 
     if (!eligible) {

@@ -242,9 +242,9 @@ var OriginFillObserver = (() => {
    * @returns {number}
    */
   function countFormFields() {
-    const fields = document.querySelectorAll(
+    const fields = OriginFillDom.deepQueryAll(document,
       'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, button[aria-haspopup="listbox"], ' +
-      '[data-automation-id="file-upload-drop-zone"]'
+      '[role="radiogroup"], [role="combobox"], [data-automation-id="file-upload-drop-zone"]'
     );
 
     let count = 0;

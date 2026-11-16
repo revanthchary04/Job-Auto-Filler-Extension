@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Software Engineer — Application (mock modern job form)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; max-width: 720px; }
+    .question { margin: 16px 0; }
+    .question-title { font-weight: 600; margin-bottom: 6px; }
+    input[type="text"], input[type="email"], textarea { width: 360px; padding: 4px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    [role="radio"], [role="option"], .yesno button { cursor: pointer; padding: 4px 8px; border: 1px solid #bbb; display: inline-block; margin: 2px; }
+    [role="radio"][aria-checked="true"], [role="option"][aria-selected="true"], .yesno button[aria-pressed="true"] { background: #def; }
+    [role="listbox"] { border: 1px solid #999; background: #fff; position: absolute; z-index: 5; }
+    [role="listbox"] [role="option"] { display: block; }
+    .dropdown { position: relative; }
+  </style>
+</head>
+<body>
+  <!-- One page with the kinds of widgets modern job platforms use (Ashby, Workable,
+       SmartRecruiters, Google Forms, MUI). Widgets record what was picked in window.__picked. -->
+  <form id="application" onsubmit="event.preventDefault()">
+    <h2>Apply for Software Engineer</h2>
+
+    <!-- Web components with shadow DOM (SmartRecruiters' Spark kit) -->
+    <spl-input id="first" data-label="First name"></spl-input>
+    <spl-input id="last" data-label="Last name"></spl-input>
+
+    <div class="question"><label for="email">Email</label><br><input type="email" id="email" name="email"></div>
+
+    <div class="question">
+      <label for="location">Where are you currently located?</label><br>
+      <input type="text" id="location" name="location">
+    </div>
+
+    <!-- Tick boxes with the question in a div above them (Lever) -->
+    <div class="question">
+      <div class="question-title">Pronouns</div>
+      <ul>
+        <li><label><input type="checkbox" name="pronouns" value="He/him"> He/him</label></li>
+        <li><label><input type="checkbox" name="pronouns" value="She/her"> She/her</label></li>
+        <li><label><input type="checkbox" name="pronouns" value="They/them"> They/them</label></li>
+      </ul>
+    </div>
+
+    <!-- ARIA radio group (Google Forms) -->
+    <div class="question">
+      <div class="question-title" id="dis-q">Do you have a disability, either visible or invisible?</div>
+      <div role="radiogroup" aria-labelledby="dis-q" id="disability">
+        <div role="radio" aria-checked="false" aria-label="Yes" tabindex="0">Yes</div>
+        <div role="radio" aria-checked="false" aria-label="No" tabindex="0">No</div>
+        <div role="radio" aria-checked="false" aria-label="Prefer not to say" tabindex="0">Prefer not to say</div>
+      </div>
+    </div>
+
+    <!-- ARIA options over hidden native radio buttons (Workable) -->
+    <div class="question">
+      <div class="question-title" id="auth-q">Are you legally authorized to work in the United States?</div>
+      <div role="radiogroup" aria-labelledby="auth-q" id="auth">
+        <label><span role="radio" aria-checked="false" tabindex="0">YES</span><input type="radio" name="auth" value="yes" aria-hidden="true" tabindex="-1" style="position:absolute;opacity:0;width:1px;height:1px"></label>
+        <label><span role="radio" aria-checked="false" tabindex="0">NO</span><input type="radio" name="auth" value="no" aria-hidden="true" tabindex="-1" style="position:absolute;opacity:0;width:1px;height:1px"></label>
+      </div>
+    </div>
+
+    <!-- Yes / No buttons (Ashby) -->
+    <div class="question">
+      <div class="question-title">Will you now or in the future require sponsorship for employment visa status?</div>
+      <div class="yesno" id="sponsorship">
+        <button type="button" aria-pressed="false">Yes</button>
+        <button type="button" aria-pressed="false">No</button>
+      </div>
+    </div>
+
+    <!-- Button dropdown (MUI / Headless UI) -->
+    <div class="question dropdown">
+      <div class="question-title" id="degree-label">Highest degree</div>
+      <button type="button" id="degree" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="degree-label degree" aria-controls="degree-list">Select…</button>
+      <ul role="listbox" id="degree-list" hidden>
+        <li role="option">Bachelor's Degree</li>
+        <li role="option">Master's Degree</li>
+        <li role="option">Doctorate</li>
+      </ul>
+    </div>
+
+    <!-- Read-only input that opens a list (Workable) -->
+    <div class="question dropdown">
+      <label id="notice-label" for="notice">Notice period / availability</label><br>
+      <input type="text" id="notice" readonly role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="notice-list" aria-labelledby="notice-label" placeholder="Select">
+      <ul role="listbox" id="notice-list" hidden>
+        <li role="option">Immediately</li>
+        <li role="option">30 days</li>
+        <li role="option">60 days</li>
+      </ul>
+    </div>
+
+    <fieldset class="question">
+      <legend>Do you have experience with Python?</legend>
+      <label><input type="radio" name="python" value="yes"> Yes</label>
+      <label><input type="radio" name="python" value="no"> No</label>
+    </fieldset>
+
+    <div class="question"><label for="cover">Cover letter</label><br><textarea id="cover" name="cover" rows="4"></textarea></div>
+
+    <!-- A résumé parser that rewrites the form must be left alone (Ashby) -->
+    <div class="question"><label for="autofill">Autofill from resume</label><input type="file" id="autofill" accept=".pdf,.doc,.docx"></div>
+    <div class="question"><label for="resume">Resume</label><input type="file" id="resume" name="resume" accept=".pdf,.doc,.docx"></div>
+
+    <button type="submit">Submit application</button>
+  </form>
+
+  <script>
+    window.__picked = {};
+
+    // Web component with an open shadow root
+    customElements.define('spl-input', class extends HTMLElement {
+      connectedCallback() {
+        const root = this.attachShadow({ mode: 'open' });
+        root.innerHTML = `<label for="i">${this.dataset.label}</label><input id="i" type="text">`;
+        root.querySelector('input').addEventListener('input', (e) => { window.__picked[this.id] = e.target.value; });
+      }
+    });
+
+    // ARIA radios: click picks
+    document.querySelectorAll('#disability [role="radio"]').forEach(radio => radio.addEventListener('click', () => {
+      document.querySelectorAll('#disability [role="radio"]').forEach(r => r.setAttribute('aria-checked', String(r === radio)));
+      window.__picked.disability = radio.textContent;
+    }));
+
+    // Hidden radio buttons behind role=radio labels
+    document.getElementById('auth').addEventListener('change', (e) => {
+      document.querySelectorAll('#auth label').forEach(label => {
+        label.querySelector('[role="radio"]').setAttribute('aria-checked', String(label.contains(e.target)));
+      });
+      window.__picked.auth = e.target.value;
+    });
+
+    // Yes / No buttons
+    document.querySelectorAll('#sponsorship button').forEach(button => button.addEventListener('click', () => {
+      document.querySelectorAll('#sponsorship button').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+      window.__picked.sponsorship = button.textContent;
+    }));
+
+    // Dropdowns that open a listbox and pick on click
+    function dropdown(triggerId, listId, show) {
+      const trigger = document.getElementById(triggerId);
+      const list = document.getElementById(listId);
+      trigger.addEventListener('click', () => { list.hidden = !list.hidden; trigger.setAttribute('aria-expanded', String(!list.hidden)); });
+      list.querySelectorAll('[role="option"]').forEach(option => option.addEventListener('click', () => {
+        show(option.textContent);
+        list.querySelectorAll('[role="option"]').forEach(o => o.setAttribute('aria-selected', String(o === option)));
+        list.hidden = true;
+        trigger.setAttribute('aria-expanded', 'false');
+        window.__picked[triggerId] = option.textContent;
+      }));
+    }
+    dropdown('degree', 'degree-list', (text) => { document.getElementById('degree').textContent = text; });
+    dropdown('notice', 'notice-list', (text) => { document.getElementById('notice').value = text; });
+  </script>
+</body>
+</html>

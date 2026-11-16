@@ -770,6 +770,22 @@
       $('fillDelayValue').textContent = e.target.value;
     });
 
+    // Chrome only asks for a permission in direct response to a click, so this one saves at once
+    $('toggleEverywhere').addEventListener('change', async (e) => {
+      const origins = ['*://*/*'];
+      let on = e.target.checked;
+      try {
+        if (on) on = await chrome.permissions.request({ origins });
+        else await chrome.permissions.remove({ origins });
+      } catch (err) {
+        on = false;
+      }
+      e.target.checked = on;
+      const { activeProfileId, ...rest } = settings;
+      settings = await OriginFillStore.updateSettings({ ...rest, runEverywhere: on });
+      showToast(on ? '✅' : 'ℹ️', on ? 'OriginFill will look for job forms on every website' : 'OriginFill runs on known job platforms only');
+    });
+
     $('saveExtSettingsBtn').addEventListener('click', async () => {
       settings.autoDetect = $('toggleAutoDetect').checked;
       settings.autoFillOnDetect = $('toggleAutoFill').checked;
@@ -856,11 +872,15 @@
           if (entry.type === 'text') {
             const suggestion = entry.derive ? entry.derive(profile, answers) : '';
             const placeholder = suggestion ? `Auto: ${suggestion}` : (entry.placeholder || '');
+            const box = entry.multiline
+              ? `<textarea class="settings__textarea settings__faq-input settings__faq-textarea" id="${controlId}" data-faq-id="${escapeHtml(entry.id)}" rows="5"
+                       placeholder="${escapeHtml(placeholder)}">${escapeHtml(current)}</textarea>`
+              : `<input class="settings__input settings__faq-input" type="text" id="${controlId}" data-faq-id="${escapeHtml(entry.id)}"
+                       value="${escapeHtml(current)}" placeholder="${escapeHtml(placeholder)}">`;
             return `
-              <div class="settings__faq-row">
+              <div class="settings__faq-row${entry.multiline ? ' settings__faq-row--wide' : ''}">
                 <label class="settings__faq-question" for="${controlId}">${escapeHtml(entry.question)}</label>
-                <input class="settings__input settings__faq-input" type="text" id="${controlId}" data-faq-id="${escapeHtml(entry.id)}"
-                       value="${escapeHtml(current)}" placeholder="${escapeHtml(placeholder)}">
+                ${box}
               </div>`;
           }
           const options = ['', ...Object.keys(entry.choices)];
@@ -932,6 +952,10 @@
     $('toggleAutoDetect').checked = settings.autoDetect !== false;
     $('toggleAutoFill').checked = settings.autoFillOnDetect === true;
     $('toggleFloatingButton').checked = settings.showFloatingButton !== false;
+    $('toggleEverywhere').checked = settings.runEverywhere === true;
+    chrome.permissions.contains({ origins: ['*://*/*'] }).then(granted => {
+      if (!granted) $('toggleEverywhere').checked = false;
+    }).catch(() => {});
     $('toggleOverwrite').checked = settings.overwriteExisting !== false;
     $('toggleDebug').checked = settings.debugLogging === true;
     $('toggleNotifications').checked = settings.showNotifications !== false;

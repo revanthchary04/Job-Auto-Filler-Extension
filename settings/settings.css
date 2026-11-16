@@ -313,6 +313,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--of-text-tertiary);
 }
 
+.settings__faq-row.settings__faq-row--wide { grid-template-columns: minmax(0, 1fr); }
+.settings__faq-row--wide .settings__faq-input.settings__faq-textarea { width: 100%; max-width: none; min-height: 110px; box-sizing: border-box; justify-self: stretch; }
+
 .settings__date-hint {
   display: block;
   min-height: 16px;

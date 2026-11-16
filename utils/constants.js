@@ -20,6 +20,42 @@ var OriginFillPortals = Object.freeze({
   NONE: 'none'
 });
 
+// ─── Job Platforms ───────────────────────────────────────────────
+// Application platforms OriginFill runs on by itself (manifest.json lists the same hosts; a test
+// keeps them in step). Platforms without their own adapter use the generic one. Anywhere else,
+// OriginFill runs from the popup, or everywhere once the person turns that on in Settings.
+var OriginFillPlatforms = Object.freeze([
+  { name: 'Workday', hosts: ['myworkdayjobs.com', 'myworkday.com', 'myworkdaysite.com'] },
+  { name: 'Greenhouse', hosts: ['greenhouse.io'] },
+  { name: 'Lever', hosts: ['lever.co'] },
+  { name: 'Ashby', hosts: ['ashbyhq.com'] },
+  { name: 'SmartRecruiters', hosts: ['smartrecruiters.com'] },
+  { name: 'Workable', hosts: ['workable.com'] },
+  { name: 'iCIMS', hosts: ['icims.com'] },
+  { name: 'Taleo', hosts: ['taleo.net'] },
+  { name: 'SAP SuccessFactors', hosts: ['successfactors.com', 'successfactors.eu', 'sapsf.com', 'sapsf.eu'] },
+  { name: 'Oracle Recruiting', hosts: ['oraclecloud.com'], path: /\/hcmUI\/CandidateExperience/i },
+  { name: 'Jobvite', hosts: ['jobvite.com'] },
+  { name: 'BambooHR', hosts: ['bamboohr.com'], path: /^\/(careers|jobs)\b/i },
+  { name: 'Recruitee', hosts: ['recruitee.com'] },
+  { name: 'Teamtailor', hosts: ['teamtailor.com'] },
+  { name: 'Personio', hosts: ['personio.de', 'personio.com'] },
+  { name: 'Breezy HR', hosts: ['breezy.hr'] },
+  { name: 'JazzHR', hosts: ['applytojob.com'] },
+  { name: 'Pinpoint', hosts: ['pinpointhq.com'] },
+  { name: 'Rippling', hosts: ['ats.rippling.com'] },
+  { name: 'Avature', hosts: ['avature.net'] },
+  { name: 'Eightfold', hosts: ['eightfold.ai'] },
+  { name: 'Yello', hosts: ['yello.co'] },
+  { name: 'Freshteam', hosts: ['freshteam.com'] },
+  { name: 'Zoho Recruit', hosts: ['zohorecruit.com', 'zohorecruit.in', 'zohorecruit.eu'] },
+  { name: 'Darwinbox', hosts: ['darwinbox.in', 'darwinbox.com'] },
+  { name: 'Keka', hosts: ['keka.com'], path: /^\/careers\b/i },
+  { name: 'Indeed', hosts: ['smartapply.indeed.com'] },
+  { name: 'Naukri', hosts: ['naukri.com'] },
+  { name: 'Internshala', hosts: ['internshala.com'] }
+]);
+
 // ─── Portal URL Patterns ─────────────────────────────────────────
 var OriginFillPortalPatterns = Object.freeze([
   { type: OriginFillPortals.WORKDAY,    pattern: /myworkday(jobs|site)?\.com/i },
@@ -105,7 +141,8 @@ var OriginFillMessages = Object.freeze({
   // Generic
   PING: 'PING',
   PONG: 'PONG',
-  GET_STATE: 'GET_STATE'
+  GET_STATE: 'GET_STATE',
+  DESCRIBE_FIELDS: 'DESCRIBE_FIELDS' // Dry run: what would be filled, touching nothing
 });
 
 // ─── Fill Sections ───────────────────────────────────────────────
@@ -204,6 +241,7 @@ var OriginFillDefaultSettings = Object.freeze({
   autoDetect: true,
   autoFillOnDetect: false,
   showFloatingButton: true,  // In-page "Autofill" button on application pages
+  runEverywhere: false,      // Also look for application forms on every other site (optional permission)
   overwriteExisting: true,   // Replace values already in a field with profile values
   showNotifications: true,
   recoveryEnabled: true,

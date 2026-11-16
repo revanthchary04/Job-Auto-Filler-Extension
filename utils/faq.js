@@ -34,6 +34,7 @@ var OriginFillFAQ = (() => {
     { id: 'eligibility', title: 'Work eligibility' },
     { id: 'preferences', title: 'Work preferences' },
     { id: 'experience', title: 'Experience & pay' },
+    { id: 'academics', title: 'Academics (India)' },
     { id: 'background', title: 'Background' },
     { id: 'health', title: 'Health & self-identification' },
     { id: 'consent', title: 'Agreements' }
@@ -49,6 +50,10 @@ var OriginFillFAQ = (() => {
    *   choices   { answer: [ways forms word it] } for pick-one questions
    *   type      'text' for free-text answers (typed, or matched against dropdown options)
    *   derive    computes an answer from the profile when the user left it blank
+   *             (profile, answers, question)
+   *   list      the answer is a list; "First / Second Preference" take one item
+   *   multiline a long answer (Settings shows a text area)
+   *   askable   false: if it can't be worked out, it isn't asked (too many wordings)
    * Order matters: the first matching entry wins, so specific questions come first.
    */
   const CATALOG = Object.freeze([
@@ -116,6 +121,22 @@ var OriginFillFAQ = (() => {
       exclude: [/\bpassport\s+(number|no|id)\b/, /\bexpir/],
       choices: yesNo()
     },
+    {
+      id: 'driversLicense',
+      group: 'eligibility',
+      question: 'Do you have a valid driver\'s licence?',
+      patterns: [/\bdriv(er'?s?|ing)\s+licen[cs]e\b/, /\bdriving\s+permit\b/],
+      exclude: [/\b(number|no|class|state|expir\w*)\b/],
+      choices: yesNo()
+    },
+    {
+      id: 'securityClearance',
+      group: 'eligibility',
+      question: 'Do you hold an active security clearance?',
+      patterns: [/\bsecurity\s+clearance\b/, /\b(active|current)\s+clearance\b/],
+      exclude: [/\b(eligible|able|willing)\s+to\s+(obtain|get|apply)\b/],
+      choices: yesNo()
+    },
 
     // ─── Work preferences ─────────────
     {
@@ -144,8 +165,42 @@ var OriginFillFAQ = (() => {
       id: 'onsite',
       group: 'preferences',
       question: 'Are you comfortable working from the office / hybrid?',
-      all: [/\b(work\s+from\s+(the\s+)?office|on-?\s?site|in-?\s?office|hybrid|in\s+person)\b/, /\b(willing|comfortable|able|open|available|ok|okay|agree)\b/],
+      all: [/\b(work(ing)?\s+from\s+(the\s+|our\s+)?office|(come|commute)\s+(in)?to\s+(the\s+|our\s+)?office|in\s+the\s+office|on-?\s?site|in-?\s?office|hybrid|in\s+person)\b/, /\b(willing|comfortable|able|open|available|ok|okay|agree)\b/],
       choices: yesNo()
+    },
+    {
+      id: 'workMode',
+      group: 'preferences',
+      question: 'Preferred way of working',
+      patterns: [
+        /\b(remote|hybrid|on-?\s?site|in-?\s?office)\b.*\b(prefer\w*|arrangement|set-?up|model|mode|option)\b/,
+        /\b(prefer\w*)\b.*\b(remote|hybrid|on-?\s?site|in-?\s?office)\b/,
+        /\bwork(ing)?\s+(arrangement|model|setup|set-up|mode|location\s+type|style)\b/
+      ],
+      choices: {
+        Hybrid: ['Hybrid', 'Hybrid (remote and office)', 'Flexible'],
+        Remote: ['Remote', 'Fully remote', 'Work from home', 'WFH', 'Remote only'],
+        'On-site': ['On-site', 'Onsite', 'On site', 'In office', 'In-office', 'Office', 'Work from office', 'WFO']
+      }
+    },
+    {
+      id: 'workHours',
+      group: 'preferences',
+      question: 'Can you work US / UK / European business hours?',
+      patterns: [
+        /\b(us|uk|est|edt|pst|pdt|cst|cet|gmt|european|american|eastern|pacific)\b.*\b(hours|time\s*zones?|business\s+hours)\b/,
+        /\boverlap\b.*\b(hours|time\s*zones?)\b/
+      ],
+      choices: yesNo()
+    },
+    {
+      id: 'timeZone',
+      group: 'preferences',
+      question: 'Your time zone',
+      type: 'text',
+      placeholder: 'IST (UTC+5:30)',
+      patterns: [/\b(your|current|which|what)\s+time\s*zone\b/, /^time\s*zone$/],
+      exclude: [/\b(work|overlap|available|willing|comfortable)\b/]
     },
     {
       id: 'preferredLocation',
@@ -160,10 +215,18 @@ var OriginFillFAQ = (() => {
         /\bpreferred\s+(work\s+|job\s+|office\s+)?(locations?|city|cities)\b/,
         /\blocation\s+preferences?\b/,
         /\b(location|city|cities|office|posting)\b.*\b(prefer(red|ences?)?|choice)\b/,
-        /\b(prefer(red|ences?)?|choice)\b.*\b(location|city|cities|office|posting)\b/
+        /\b(prefer(red|ences?)?|choice)\b.*\b(location|city|cities|office|posting)\b/,
+        /\b(which|what)\s+(of\s+(our|these|the)\s+)?(locations?|offices?|cities)\b/
       ],
       // Unanswered: your own city is the likeliest first choice
       derive: (profile) => (profile && profile.personal && profile.personal.city) || ''
+    },
+    {
+      id: 'servingNotice',
+      group: 'preferences',
+      question: 'Are you currently serving your notice period?',
+      patterns: [/\b(currently\s+)?serving\s+(your\s+|the\s+)?notice\b/, /\bon\s+notice\s+period\b/],
+      choices: yesNo()
     },
     {
       id: 'noticePeriod',
@@ -191,7 +254,7 @@ var OriginFillFAQ = (() => {
       patterns: [
         /\b(years?|yrs)\s+of\s+(total\s+|overall\s+|professional\s+|relevant\s+|work\s+|industry\s+|it\s+)?experience\b/,
         /\bhow\s+many\s+years\b.*\bexperience\b/,
-        /\b(total|overall)\s+(work\s+|professional\s+)?experience\b/
+        /\b(total|overall|relevant)\s+(work\s+|professional\s+|it\s+)?experience\b/
       ],
       // "Years of experience with Java" asks about a skill, not the total
       exclude: [/\bexperience\s+(with|in|using|on|of)\s+(?!the\s+industry)/, /\b(with|in|using)\s+\w+.*\bexperience\b/],
@@ -221,6 +284,81 @@ var OriginFillFAQ = (() => {
       ]
     },
     {
+      id: 'salaryRangeOk',
+      group: 'experience',
+      question: 'Are you comfortable with the role\'s stated salary range?',
+      patterns: [/\b(salary|compensation|pay)\s+(range|band|bracket)\b.*\b(comfortable|okay|ok|acceptable|align\w*|within|fine|agree)\b/,
+        /\b(comfortable|okay|ok|aligned?)\b.*\b(salary|compensation|pay)\s+(range|band)\b/],
+      choices: yesNo()
+    },
+    {
+      id: 'reasonForChange',
+      group: 'experience',
+      question: 'Reason for looking for a change',
+      type: 'text',
+      placeholder: 'Looking for larger-scale problems',
+      patterns: [/\breason\s+for\s+(a\s+)?(job\s+)?(change|leaving|switch\w*|looking)\b/, /\bwhy\s+(are\s+you\s+|do\s+you\s+want\s+to\s+)?(leav\w*|chang\w*|switch\w*)\s+(your\s+)?(current\s+)?(job|role|company|employer)\b/]
+    },
+    {
+      id: 'englishLevel',
+      group: 'experience',
+      question: 'English proficiency',
+      type: 'text',
+      placeholder: 'Fluent',
+      patterns: [/\benglish\b.*\b(proficien\w*|fluen\w*|level|skills?|competence)\b/, /\b(proficien\w*|fluen\w*|level)\b.*\benglish\b/]
+    },
+    {
+      id: 'languages',
+      group: 'experience',
+      question: 'Languages you speak',
+      type: 'text',
+      placeholder: 'English, Hindi, Telugu',
+      patterns: [/\blanguages?\s+(do\s+you\s+)?(speak|known|spoken|you\s+know)\b/, /\b(spoken|known)\s+languages?\b/, /^languages?$/],
+      exclude: [/\bprogramming\b/]
+    },
+    {
+      id: 'summary',
+      group: 'experience',
+      question: 'Professional summary (a few lines about you)',
+      type: 'text',
+      multiline: true,
+      placeholder: 'Software engineer with 3 years of …',
+      patterns: [/^(professional\s+|profile\s+|career\s+)?summary$/, /\b(professional|profile|career)\s+summary\b/, /^about\s+(you|me|yourself)$/]
+    },
+    {
+      id: 'coverLetter',
+      group: 'experience',
+      question: 'Cover letter (used when a form has a box for one)',
+      type: 'text',
+      multiline: true,
+      placeholder: 'Dear Hiring Manager, …',
+      patterns: [/\bcover\s*letter\b/, /\bmotivation(al)?\s+letter\b/, /\bletter\s+of\s+(motivation|interest)\b/],
+      exclude: [/\b(upload|attach)\b/]
+    },
+    {
+      id: 'skillExperience',
+      group: 'experience',
+      hidden: true,
+      askable: false,
+      question: 'Do you have experience with …?',
+      patterns: [/\b(do|have)\s+you\s+(have\s+)?(any\s+)?(\w+\s+)?experience\s+(with|in|using|on|of)\b/, /\bare\s+you\s+(familiar|experienced|proficient|comfortable)\s+(with|in|using)\b/],
+      exclude: [/\bhow\s+(many|much|long)\b/, /\byears?\b/, /\bdescribe\b/],
+      choices: yesNo(),
+      // "Do you have experience with React?" → Yes when React is in your skills. The skill asked
+      // about must be yours exactly: React is not React Native
+      derive: (profile, answers, question) => {
+        const key = (s) => String(s).toLowerCase().replace(/[^a-z0-9+#]/g, '');
+        const skills = new Set(((profile && profile.skills) || []).map(key).filter(Boolean));
+        const asked = String(question || '').split(/\b(?:with|in|using|on|of)\b/i).slice(1).join(' ')
+          .replace(/[?.!]+\s*$/, '').replace(/\b(such as|like|including|frameworks?|tools?|languages?|the|technolog(y|ies))\b/gi, ' ');
+        if (!asked.trim() || skills.size === 0) return '';
+        const all = /\band\b|&/i.test(asked);
+        const items = asked.split(all ? /\s*(?:,|\band\b|&)\s*/i : /\s*(?:,|\bor\b|\/)\s*/i).map(key).filter(Boolean);
+        if (items.length === 0) return '';
+        return (all ? items.every(i => skills.has(i)) : items.some(i => skills.has(i))) ? 'Yes' : '';
+      }
+    },
+    {
       id: 'currentlyEmployed',
       group: 'experience',
       question: 'Are you currently employed?',
@@ -231,6 +369,61 @@ var OriginFillFAQ = (() => {
         if (jobs.length === 0) return '';
         return jobs.some(j => j.isCurrent) ? 'Yes' : 'No';
       }
+    },
+
+    // ─── Academics (India) ─────────────
+    {
+      id: 'tenthScore',
+      group: 'academics',
+      question: 'Class 10 (SSC) percentage / CGPA',
+      type: 'text',
+      placeholder: '92%',
+      patterns: [/\b(10th|ssc|sslc|class\s*(x|10)|matric\w*)\b.*\b(percent\w*|marks?|cgpa|gpa|score|grade|aggregate|result)\b/,
+        /\b(percent\w*|marks?|cgpa|gpa|score|aggregate)\b.*\b(10th|ssc|sslc|class\s*(x|10))\b/],
+      derive: (profile) => schoolEntry(profile, /\b(10th|ssc|sslc|class\s*(x|10)|matric\w*)\b/i, 'gpa')
+    },
+    {
+      id: 'twelfthScore',
+      group: 'academics',
+      question: 'Class 12 (Intermediate / HSC) percentage',
+      type: 'text',
+      placeholder: '89%',
+      patterns: [/\b(12th|hsc|intermediate|inter|puc|pre-?university|class\s*(xii|12)|higher\s+secondary)\b.*\b(percent\w*|marks?|cgpa|gpa|score|grade|aggregate|result)\b/,
+        /\b(percent\w*|marks?|cgpa|gpa|score|aggregate)\b.*\b(12th|hsc|intermediate|class\s*(xii|12))\b/],
+      derive: (profile) => schoolEntry(profile, /\b(12th|hsc|intermediate|puc|class\s*(xii|12)|higher\s+secondary)\b/i, 'gpa')
+    },
+    {
+      id: 'tenthYear',
+      group: 'academics',
+      question: 'Class 10 year of passing',
+      type: 'text',
+      placeholder: '2016',
+      patterns: [/\b(10th|ssc|sslc|class\s*(x|10))\b.*\b(year|passing|passed|completion)\b/, /\b(year|passing)\b.*\b(10th|ssc|sslc|class\s*(x|10))\b/],
+      derive: (profile) => schoolEntry(profile, /\b(10th|ssc|sslc|class\s*(x|10)|matric\w*)\b/i, 'endYear')
+    },
+    {
+      id: 'twelfthYear',
+      group: 'academics',
+      question: 'Class 12 year of passing',
+      type: 'text',
+      placeholder: '2018',
+      patterns: [/\b(12th|hsc|intermediate|puc|class\s*(xii|12))\b.*\b(year|passing|passed|completion)\b/, /\b(year|passing)\b.*\b(12th|hsc|intermediate|class\s*(xii|12))\b/],
+      derive: (profile) => schoolEntry(profile, /\b(12th|hsc|intermediate|puc|class\s*(xii|12)|higher\s+secondary)\b/i, 'endYear')
+    },
+    {
+      id: 'backlogs',
+      group: 'academics',
+      question: 'Active backlogs',
+      type: 'text',
+      placeholder: '0',
+      patterns: [/\bbacklogs?\b/, /\barrears?\b/, /\bstanding\s+(arrears|backlogs)\b/]
+    },
+    {
+      id: 'educationGap',
+      group: 'academics',
+      question: 'Any gap in your education or career?',
+      patterns: [/\b(gap|break)\s+(in\s+)?(your\s+)?(education|studies|academics|career|employment)\b/, /\b(education(al)?|academic|career|study)\s+(gap|break)s?\b/, /\bgap\s+years?\b/],
+      choices: yesNo()
     },
 
     // ─── Background ─────────────
@@ -264,6 +457,29 @@ var OriginFillFAQ = (() => {
       question: 'Have you applied or interviewed here in the last 12 months?',
       patterns: [/\b(previously|already|recently|ever)\s+(applied|interviewed)\b/, /\b(applied|interviewed)\b.*\b(before|previously|past|last\s+\d+\s+months)\b/],
       choices: yesNo()
+    },
+    {
+      id: 'drugTest',
+      group: 'background',
+      question: 'Are you willing to take a drug test?',
+      patterns: [/\bdrug\s+(test|testing|screen\w*)\b/, /\b(substance|alcohol)\s+(test|screen\w*)\b/],
+      choices: yesNo()
+    },
+    {
+      id: 'dateOfBirth',
+      group: 'background',
+      question: 'Date of birth',
+      type: 'text',
+      placeholder: '15/08/2000',
+      patterns: [/\bdate\s+of\s+birth\b/, /\bbirth\s*date\b/, /^dob$/, /\bd\.?o\.?b\.?\b/]
+    },
+    {
+      id: 'parentName',
+      group: 'background',
+      question: 'Father\'s / guardian\'s name',
+      type: 'text',
+      placeholder: 'Ramesh Verma',
+      patterns: [/\b(father'?s?|guardian'?s?|parent'?s?)\s+(full\s+)?name\b/]
     },
     {
       id: 'backgroundCheck',
@@ -323,10 +539,30 @@ var OriginFillFAQ = (() => {
       }
     },
     {
+      id: 'pronouns',
+      group: 'health',
+      question: 'Pronouns',
+      patterns: [/\bpronouns?\b/],
+      choices: {
+        'She/her': ['She/her', 'She/Her/Hers', 'She / Her', 'she/her/hers'],
+        'He/him': ['He/him', 'He/Him/His', 'He / Him', 'he/him/his'],
+        'They/them': ['They/them', 'They/Them/Theirs', 'They / Them'],
+        'Prefer not to say': [...PREFER_NOT, 'Use name only']
+      }
+    },
+    {
+      id: 'maritalStatus',
+      group: 'health',
+      question: 'Marital status',
+      patterns: [/\bmarital\s+status\b/, /\bare\s+you\s+married\b/],
+      choices: { Single: ['Single', 'Unmarried', 'Never married'], Married: ['Married'], 'Prefer not to say': PREFER_NOT }
+    },
+    {
       id: 'gender',
       group: 'health',
       question: 'Gender',
-      patterns: [/\bgender\b/, /^sex$/, /^sex\b\s*[(/]/],
+      // Also recognised from its options when the question is only "Please select"
+      patterns: [/\bgender\b/, /^sex$/, /^sex\b\s*[(/]/, /\b(male|man)\b.*\b(female|woman)\b/],
       exclude: [/\btransgender\b/, /\bidentity\b.*\bsame\b/],
       choices: {
         Male: ['Male', 'Man', 'M'],
@@ -361,11 +597,26 @@ var OriginFillFAQ = (() => {
         /\bterms\s+(and|&)\s+conditions\b/,
         /\bprivacy\s+(policy|notice|statement)\b/,
         /\bdata\s+(privacy|protection|processing)\b/,
-        /\bconsent\b/
+        /\bconsent\b/,
+        /\b(can|do)\s+you\s+(confirm|certify|attest)\b/,
+        /\bconfirm\s+that\b.*\b(true|accurate|correct|complete|own\s+work)\b/
       ],
       choices: { Yes: ['Yes', 'I agree', 'I accept', 'I consent', 'Agree', 'Accept', 'I acknowledge', 'Acknowledge', 'I understand'] }
     }
   ]);
+
+  /**
+   * A value from the education entry for a school leaving exam ("10th", "Intermediate"), if the
+   * person added one in Settings → Education.
+   */
+  function schoolEntry(profile, test, key) {
+    const entry = ((profile && profile.education) || []).find(e => test.test(`${e.degree || ''} ${e.fieldOfStudy || ''}`));
+    if (!entry || !entry[key]) return '';
+    const value = String(entry[key]).trim();
+    if (key !== 'endYear') return value;
+    const year = value.match(/\b(19|20)\d{2}\b/);
+    return year ? year[0] : value;
+  }
 
   // ─── Matching ──────────────────────────────────────────────────
 
@@ -431,8 +682,10 @@ var OriginFillFAQ = (() => {
    * @returns {string[]}
    */
   function candidatesFor(entry, answer) {
-    const wordings = entry.choices && entry.choices[answer];
-    return [...new Set([answer, ...(wordings || [])])];
+    const wordings = (entry.choices && entry.choices[answer]) || [];
+    // "0" backlogs answers "Do you have any backlogs?" too
+    const none = /^(0|zero|none|nil|no)$/i.test(answer) ? ['0', 'No', 'None', 'Nil'] : [];
+    return [...new Set([answer, ...wordings, ...none])];
   }
 
   /**
@@ -454,9 +707,11 @@ var OriginFillFAQ = (() => {
     let short = false;
 
     if (!answer && typeof entry.derive === 'function') {
-      answer = String(entry.derive(profile, answers) || '').trim();
+      answer = String(entry.derive(profile, answers, questionText) || '').trim();
       derived = !!answer;
     }
+    // Some questions come in too many wordings to ask about; they're answered only when worked out
+    if (!answer && entry.askable === false) return null;
 
     if (answer && entry.list) {
       const part = pickFromList(answer, normalize(questionText));

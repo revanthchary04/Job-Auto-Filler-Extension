@@ -22,6 +22,7 @@ const MOCK_DIR = path.join(__dirname, 'mock-workday');
 const WORKDAY_HOST = 'acme.wd5.myworkdayjobs.com';
 const LEVER_HOST = 'jobs.lever.co';
 const YELLO_HOST = 'eyglobal.yello.co';
+const MODERN_HOST = 'jobs.ashbyhq.com';
 
 // ─── Test data ───────────────────────────────────────────────────
 
@@ -42,7 +43,7 @@ const PROFILE = {
     { question: 'require sponsorship', answer: 'No' }
   ],
   // Common questions answered once in Settings (utils/faq.js)
-  faq: { disability: 'No', majorIllness: 'No', noticePeriod: '30 days', preferredLocation: 'Hyderabad, Pune' },
+  faq: { disability: 'No', majorIllness: 'No', noticePeriod: '30 days', preferredLocation: 'Hyderabad, Pune', pronouns: 'She/her', coverLetter: 'Dear hiring team, I would love to build with you.' },
   workExperience: [
     { company: 'Analytical Engines', jobTitle: 'Staff Engineer', location: 'Austin, TX', isCurrent: true, startDate: '2021-03', endDate: '', bullets: ['Led the engine team', 'Shipped v2'] },
     { company: 'Difference Labs', jobTitle: 'Software Engineer', location: 'Remote', isCurrent: false, startDate: 'Jun 2018', endDate: '15-02-2021', bullets: ['Built tools'] }
@@ -123,6 +124,7 @@ function startServer() {
   };
   const genericForm = fs.readFileSync(path.join(__dirname, 'generic-form.html'));
   const yelloForm = fs.readFileSync(path.join(__dirname, 'yello-form.html'));
+  const modernForm = fs.readFileSync(path.join(__dirname, 'modern-form.html'));
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -139,6 +141,7 @@ function startServer() {
     if (url.pathname === '/app.js') return send(fs.readFileSync(path.join(MOCK_DIR, 'app.js')), 'text/javascript');
     if ((req.headers.host || '').startsWith(LEVER_HOST)) return send(genericForm, 'text/html');
     if ((req.headers.host || '').startsWith(YELLO_HOST)) return send(yelloForm, 'text/html');
+    if ((req.headers.host || '').startsWith(MODERN_HOST)) return send(modernForm, 'text/html');
     return send(fs.readFileSync(path.join(MOCK_DIR, 'index.html')), 'text/html');
   });
 
@@ -209,7 +212,7 @@ async function main() {
     args: [
       `--disable-extensions-except=${ROOT}`,
       `--load-extension=${ROOT}`,
-      `--host-resolver-rules=MAP ${WORKDAY_HOST} 127.0.0.1, MAP ${LEVER_HOST} 127.0.0.1, MAP ${YELLO_HOST} 127.0.0.1`
+      `--host-resolver-rules=MAP ${WORKDAY_HOST} 127.0.0.1, MAP ${LEVER_HOST} 127.0.0.1, MAP ${YELLO_HOST} 127.0.0.1, MAP ${MODERN_HOST} 127.0.0.1`
     ]
   });
 
@@ -493,7 +496,7 @@ async function main() {
     check('phone', leverValues.phone, '+1 (555) 123-4567');
     check('current company', leverValues.org, 'Analytical Engines');
     check('LinkedIn', leverValues['urls[LinkedIn]'], 'https://linkedin.com/in/ada');
-    check('current location → city', leverValues.location, 'Austin');
+    check('current location → "City, State, Country"', leverValues.location, 'Austin, CA, USA');
     check('résumé file input', leverValues.resume, ['Ada_Lovelace_Resume.pdf']);
     check('sponsorship select from saved answers', leverValues.sponsorship, 'no');
     check('college not in the list → "Others" + "Enter your college name"', [leverValues.college, leverValues.collegeOther], ['others', 'Stanford University']);
@@ -553,6 +556,39 @@ async function main() {
     const savedFaq = await sw.evaluate(async () => (await OriginFillStore.getProfiles())[0].faq);
     check('and remembers it for next time', savedFaq.shifts, 'Yes');
     await sw.evaluate(async (profile) => { await chrome.storage.local.set({ originfill_profiles: [profile] }); }, PROFILE);
+
+    // ─── Modern job form: web components, ARIA widgets, buttons, dropdowns ───
+    console.log('\nModern job form (jobs.ashbyhq.com)');
+    const modern = await context.newPage();
+    watch(modern, 'modern');
+    await modern.goto(`http://${MODERN_HOST}:${port}/acme/123/application`);
+    await modern.waitForSelector('#application');
+    const modernReport = await autofill(modern, sw);
+    const mv = await modern.evaluate(() => ({
+      first: document.querySelector('#first').shadowRoot.querySelector('input').value,
+      last: document.querySelector('#last').shadowRoot.querySelector('input').value,
+      email: document.querySelector('#email').value,
+      location: document.querySelector('#location').value,
+      pronouns: Array.from(document.querySelectorAll('[name="pronouns"]:checked')).map(b => b.value),
+      picked: window.__picked,
+      python: (document.querySelector('[name="python"]:checked') || {}).value || '',
+      cover: document.querySelector('#cover').value,
+      autofillUpload: document.querySelector('#autofill').files.length,
+      resume: Array.from(document.querySelector('#resume').files).map(f => f.name)
+    }));
+    check('names inside web components (shadow DOM)', [mv.first, mv.last], ['Ada', 'Lovelace']);
+    check('"Where are you currently located?"', mv.location, 'Austin, CA, USA');
+    check('pronoun tick boxes under a separate question', mv.pronouns, ['She/her']);
+    check('ARIA radio group (Google Forms style)', mv.picked.disability, 'No');
+    check('Yes / No buttons', mv.picked.sponsorship, 'No');
+    check('ARIA options over hidden radio buttons (Workable style)', mv.picked.auth, 'yes');
+    check('button dropdown ("Master\'s" → "Master\'s Degree")', mv.picked.degree, "Master's Degree");
+    check('read-only dropdown input (Workable style)', mv.picked.notice, '30 days');
+    check('"Do you have experience with Python?" from your skills', mv.python, 'yes');
+    check('cover letter from your answers', mv.cover, PROFILE.faq.coverLetter);
+    check('leaves "Autofill from resume" alone, uploads to Resume', [mv.autofillUpload, mv.resume], [0, ['Ada_Lovelace_Resume.pdf']]);
+    check('no failed fields', rowsWith(modernReport, 'failed'), []);
+    await modern.close();
 
     // ─── Settings edits (encrypted profile) reach the page ───
     console.log('\nSettings → page');

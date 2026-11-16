@@ -2,7 +2,7 @@
 
 > *"Never lose a job application form again."*
 
-**OriginFill** is a free Chrome extension that fills **Workday** job applications for you: name, contact details, address, work history, education, skills, links and your résumé, one click per application step. It also works on Yello (EY and other campus recruiting), Greenhouse, Lever, iCIMS, Taleo and most other application forms.
+**OriginFill** is a free Chrome extension that fills job applications for you: name, contact details, address, work history, education, skills, links, your résumé and the usual screening questions, one click per application step. It works on **Workday**, **Greenhouse**, **Lever**, **Ashby**, **SmartRecruiters**, **Workable**, **iCIMS**, **Taleo**, **SuccessFactors**, **Oracle Recruiting** and about 30 job platforms in all (see [Supported job sites](#-supported-job-sites)), and on any other application form once you turn on **Use on every website**.
 
 Typing the same details into every Workday application takes 20–30 minutes. With OriginFill each step takes a few seconds, and you only answer the questions that are actually different.
 
@@ -68,6 +68,22 @@ Write names as they appear on your documents: Workday matches dropdown options b
 On **My Experience**, OriginFill clicks **Add** once for each job, school and website in your profile, fills them in, and uploads your résumé. Running Autofill again is safe: it fills only what's missing and never adds duplicate entries.
 
 You can also click the OriginFill toolbar icon and use **Auto-Fill This Page** or fill one section (Personal / Education / Work). On other job sites, open the popup and choose **Fill this page anyway**.
+
+## 🌐 Supported job sites
+
+The ⚡ button appears by itself on application forms on:
+
+| | |
+|---|---|
+| **Big platforms** | Workday, Greenhouse, Lever, Ashby, SmartRecruiters, Workable, iCIMS, Taleo, SAP SuccessFactors, Oracle Recruiting, Jobvite, Avature, Eightfold |
+| **Smaller platforms** | BambooHR, Recruitee, Teamtailor, Personio, Breezy HR, JazzHR, Pinpoint, Rippling, Freshteam, Zoho Recruit |
+| **India & campus** | Naukri, Indeed Apply, Internshala, Darwinbox, Keka, Yello |
+
+**Everywhere else** (a company's own careers page, Google Forms, Microsoft Forms…): turn on **Settings → Extension Settings → Use on every website**. Chrome asks once for permission to read pages. A tiny check then looks for application forms (a résumé upload, or an email box with a name or phone box, on a page about jobs) and loads OriginFill only there. Without it, open the popup on such a page and choose **Fill this page anyway**.
+
+It understands the widgets these sites use: plain fields and lists, searchable lists that load as you type (Select2, Chosen), type-ahead boxes, button dropdowns (MUI, Radix, Headless UI), Google-Forms-style option groups, Yes/No buttons, tick-box groups whose question sits above them, and form fields inside web components (SmartRecruiters).
+
+LinkedIn Easy Apply is left out on purpose: LinkedIn restricts accounts it thinks use automation tools. You can still use **Fill this page anyway** there at your own risk.
 
 ### Common questions
 
@@ -144,9 +160,10 @@ Workday logs you out after a period of inactivity. OriginFill keeps a copy of wh
 │   ├── observer.js            # Follows SPA step changes
 │   ├── session-guard.js       # Timeout detection & recovery snapshots
 │   ├── panel.js               # Floating ⚡ Autofill button (shadow DOM)
+│   ├── sniffer.js             # "Use on every website": finds application forms, loads OriginFill there
 │   └── portals/
 │       ├── workday.js         # Workday fields & widgets (dropdowns, prompts, dates, Add buttons, upload)
-│       └── generic.js         # Native inputs, selects, radios, comboboxes on other sites
+│       └── generic.js         # Every other site: native fields, Select2/Chosen, ARIA widgets, buttons, shadow DOM
 ├── utils/
 │   ├── dom-actions.js         # Event simulation & native control fillers
 │   ├── field-mapper.js        # Label → field type rules, profile values, aliases, dates, saved answers
@@ -156,16 +173,21 @@ Workday logs you out after a period of inactivity. OriginFill keeps a copy of wh
 ├── storage/                   # Encrypted profiles, settings, résumés (extension pages + worker only)
 ├── popup/ · settings/         # UI
 ├── tests/                     # Jest unit tests + tests/e2e (real browser)
-└── scripts/package.js         # Builds dist/originfill-<version>.zip
+└── scripts/
+    ├── package.js             # Builds dist/originfill-<version>.zip
+    └── probe-live.js          # Read-only dry run on live application forms (npm run probe)
 ```
 
 ```bash
 npm install
 npm test               # unit tests (Jest + jsdom)
 npx playwright install chromium
-npm run test:e2e       # loads the extension in Chromium and fills a mock Workday application
+npm run test:e2e       # loads the extension in Chromium and fills mock Workday, Lever, Yello and modern-widget forms
+npm run probe          # dry run on live application forms (Greenhouse, Lever, Ashby, Workable, …), read-only
 npm run package        # dist/originfill-<version>.zip for the Chrome Web Store
 ```
+
+`npm run probe` finds one open job per platform through the platforms' public job APIs, opens its application form and asks OriginFill what it *would* fill in each field. It types, clicks, uploads and submits nothing. Use it to check coverage after a site changes its form.
 
 The end-to-end test (`tests/e2e`) serves a React mock of Workday's apply flow on an `acme.wd5.myworkdayjobs.com` hostname. The mock copies Workday's markup and widget behaviour: `formField-*` wrappers, popup listboxes, prompts that search on Enter, keyboard-only date boxes and "Add" sections. The test drives the real extension through all six steps. Branded Google Chrome ignores `--load-extension`, so use Playwright's Chromium (or set `CHROME_PATH`). Add `HEADED=1` to watch and `DEBUG=1` for logs.
 

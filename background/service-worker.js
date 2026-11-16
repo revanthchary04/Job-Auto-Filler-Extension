@@ -59,6 +59,7 @@ const SW_DefaultSettings = Object.freeze({
   autoDetect: true,
   autoFillOnDetect: false,
   showFloatingButton: true,
+  runEverywhere: false,
   overwriteExisting: true,
   showNotifications: true,
   recoveryEnabled: true,
@@ -120,6 +121,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
   // Tabs opened before this install/update have no (or an orphaned) content script
   reinjectIntoOpenTabs();
+  syncEverywhereScript();
 });
 
 // ─── Message Router ──────────────────────────────────────────────
@@ -138,7 +140,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (tabId && data) updateBadge(tabId, data.type);
       return false;
 
+    // "Use on every website": the sniffer found an application form in this page
     case SW_Messages.INJECT_RUNTIME:
+      if (data?.fromSniffer && tabId) {
+        getStorageValue(SW_StorageKeys.SETTINGS)
+          .then(s => (s && s.runEverywhere ? ensureRuntime(tabId, sender.frameId || undefined) : { ok: false }))
+          .then(sendResponse, err => sendResponse({ ok: false, error: err.message }));
+        return true;
+      }
+    // falls through
     case SW_Messages.DETECT_ON_DEMAND:
       resolveTabId(data?.tabId ?? message.tabId)
         .then(id => id ? ensureRuntime(id) : { ok: false, error: 'No active tab' })
@@ -240,9 +250,10 @@ function isRestrictedUrl(url) {
  * @param {number} tabId
  * @returns {Promise<boolean>}
  */
-async function pingTab(tabId) {
+async function pingTab(tabId, frameId) {
   try {
-    const response = await chrome.tabs.sendMessage(tabId, { type: SW_Messages.PING });
+    const options = frameId !== undefined ? { frameId } : undefined;
+    const response = await chrome.tabs.sendMessage(tabId, { type: SW_Messages.PING }, options);
     return !!response;
   } catch (e) {
     return false;
@@ -256,8 +267,8 @@ async function pingTab(tabId) {
  * @param {number} tabId
  * @returns {Promise<{ ok: boolean, injected?: boolean, error?: string }>}
  */
-async function ensureRuntime(tabId) {
-  if (await pingTab(tabId)) return { ok: true, injected: false };
+async function ensureRuntime(tabId, frameId) {
+  if (await pingTab(tabId, frameId)) return { ok: true, injected: false };
 
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -265,12 +276,14 @@ async function ensureRuntime(tabId) {
       return { ok: false, error: 'OriginFill can\'t run on this page.', reason: 'restricted_url' };
     }
 
+    // An application form inside an embedded frame gets OriginFill in that frame
+    const target = frameId ? { tabId, frameIds: [frameId] } : { tabId };
     // A fresh boot token lets init.js replace an orphaned copy left by an extension update
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target,
       func: () => { window.__originfillBootToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
     });
-    await chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPTS });
+    await chrome.scripting.executeScript({ target, files: CONTENT_SCRIPTS });
   } catch (err) {
     console.warn('[OriginFill][SW] Injection failed:', err.message);
     return { ok: false, error: 'OriginFill can\'t access this page. Reload it and try again.', reason: 'injection_failed' };
@@ -278,11 +291,53 @@ async function ensureRuntime(tabId) {
 
   // Give init.js a moment to register its listeners
   for (let i = 0; i < 10; i++) {
-    if (await pingTab(tabId)) return { ok: true, injected: true };
+    if (await pingTab(tabId, frameId)) return { ok: true, injected: true };
     await new Promise(r => setTimeout(r, 100));
   }
   return { ok: false, error: 'OriginFill didn\'t start on this page. Reload it and try again.', reason: 'no_response' };
 }
+
+// ─── "Use on every website" ──────────────────────────────────────
+
+const EVERYWHERE_SCRIPT_ID = 'originfill-everywhere';
+const EVERYWHERE_ORIGINS = ['*://*/*'];
+
+/**
+ * Run the small application-form detector (content/sniffer.js) on every site, when the person
+ * turned on "Use on every website" and Chrome granted the permission. Known job platforms are
+ * left out: they get OriginFill directly.
+ */
+async function syncEverywhereScript() {
+  try {
+    const settings = (await getStorageValue(SW_StorageKeys.SETTINGS)) || {};
+    const granted = await chrome.permissions.contains({ origins: EVERYWHERE_ORIGINS });
+    const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [EVERYWHERE_SCRIPT_ID] });
+    const wanted = !!settings.runEverywhere && granted;
+
+    if (wanted && registered.length === 0) {
+      await chrome.scripting.registerContentScripts([{
+        id: EVERYWHERE_SCRIPT_ID,
+        matches: EVERYWHERE_ORIGINS,
+        excludeMatches: chrome.runtime.getManifest().content_scripts.flatMap(entry => entry.matches),
+        js: ['content/sniffer.js'],
+        runAt: 'document_idle',
+        allFrames: true,
+        persistAcrossSessions: true
+      }]);
+    } else if (!wanted && registered.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ ids: [EVERYWHERE_SCRIPT_ID] });
+    }
+  } catch (err) {
+    console.warn('[OriginFill][SW] Every-website setting not applied:', err.message);
+  }
+}
+
+chrome.permissions.onAdded.addListener(syncEverywhereScript);
+chrome.permissions.onRemoved.addListener(syncEverywhereScript);
+chrome.runtime.onStartup.addListener(syncEverywhereScript);
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[SW_StorageKeys.SETTINGS]) syncEverywhereScript();
+});
 
 /**
  * Re-inject into already-open job portal tabs after install/update.

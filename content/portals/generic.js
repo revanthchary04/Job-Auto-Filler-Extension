@@ -29,9 +29,14 @@ var OriginFillGeneric = (() => {
   function getFields({ root = document, profile = null } = {}) {
     const results = [];
     const seenRadioGroups = new Set();
+    const seenCheckboxGroups = new Set();
 
-    root.querySelectorAll(CONTROL_SELECTOR).forEach(element => {
-      if (element.disabled || element.readOnly) return;
+    OriginFillDom.deepQueryAll(root, CONTROL_SELECTOR).forEach(element => {
+      if (element.disabled) return;
+      // Hidden helper inputs, but not the <select> behind a Select2 / Chosen box (also aria-hidden)
+      if (element.getAttribute('aria-hidden') === 'true' && !(element.tagName === 'SELECT' && enhancedWidget(element))) return;
+      // A read-only box that opens a list is a dropdown (handled with the button dropdowns)
+      if (element.readOnly) return;
       if (element.tagName !== 'SELECT' && element.closest(WIDGET.container)) return;
 
       const isFile = element.type === 'file';
@@ -44,10 +49,22 @@ var OriginFillGeneric = (() => {
         if (!groupKey || seenRadioGroups.has(groupKey)) return;
         seenRadioGroups.add(groupKey);
       }
+      // Tick boxes that share a name are one question ("Pronouns": He/him, She/her…)
+      if (element.type === 'checkbox') {
+        const group = checkboxGroup(element);
+        if (group.length > 1) {
+          if (seenCheckboxGroups.has(group[0])) return;
+          seenCheckboxGroups.add(group[0]);
+        }
+      }
 
       const field = describe(element, profile);
       if (field) results.push(field);
     });
+
+    // Questions drawn without form controls: ARIA roles, Yes/No buttons, button dropdowns
+    collectChoiceWidgets(root, profile, results);
+    collectListboxButtons(root, profile, results);
 
     assignEntryIndexes(results);
     OriginFillLogger.info(`Generic: Found ${results.length} fillable fields`);
@@ -61,19 +78,29 @@ var OriginFillGeneric = (() => {
    * @returns {Object|null}
    */
   function describe(element, profile) {
-    const control = controlKind(element);
+    let control = controlKind(element);
     let label = OriginFillDetector.getInputLabel(element);
     let radios = null;
+    let checkboxes = null;
 
     if (control === 'radio') {
+      const scope = element.getRootNode().querySelectorAll ? element.getRootNode() : document;
       radios = element.name
-        ? Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape(element.name)}"]`))
+        ? Array.from(scope.querySelectorAll(`input[type="radio"][name="${CSS.escape(element.name)}"]`))
         : Array.from((element.closest('fieldset, [role="radiogroup"]') || element.parentElement).querySelectorAll('input[type="radio"]'));
-      label = groupQuestion(element) || label;
+      label = groupQuestionText(radios) || label;
+    } else if (control === 'checkbox') {
+      const group = checkboxGroup(element);
+      if (group.length > 1) {
+        checkboxes = group;
+        control = 'checkboxGroup';
+        label = groupQuestionText(group) || label;
+      }
     }
+    const options = radios || checkboxes;
 
     let detection;
-    if (control === 'radio') {
+    if (options) {
       const hints = [element.name].filter(Boolean);
       const { section } = OriginFillFieldMapper.detectSectionContext(element);
       const result = OriginFillFieldMapper.classifyText({ label, hints, control: 'text', section });
@@ -85,7 +112,7 @@ var OriginFillGeneric = (() => {
     const savedAnswer = !detection.fieldType && profile && label
       ? OriginFillFieldMapper.findSavedAnswer(profile, label)
       : null;
-    const contextText = radios ? `${label} ${radios.map(radioLabel).join(' ')}` : '';
+    const contextText = options ? `${label} ${options.map(radioLabel).join(' ')}` : '';
     const commonQuestion = !detection.fieldType && label ? OriginFillFAQ.match(label, contextText) : null;
     if (!detection.fieldType && !savedAnswer && !commonQuestion) return null;
 
@@ -94,8 +121,8 @@ var OriginFillGeneric = (() => {
       element,
       wrapper: element.closest('.form-group, .field, .application-question, fieldset, li, div') || element.parentElement,
       control,
-      controls: radios || [element],
-      parts: radios ? { radios } : null,
+      controls: options || [element],
+      parts: radios ? { radios } : checkboxes ? { checkboxes } : null,
       dropZone: null,
       label: label || element.name || element.id || detection.fieldType,
       contextText,
@@ -158,6 +185,70 @@ var OriginFillGeneric = (() => {
   }
 
   /**
+   * The tick boxes answering the same question as this one: same name, or the other boxes of
+   * its option list (<fieldset>, role=group, <ul>). A lone box (a consent tick) is its own.
+   * @param {HTMLInputElement} box
+   * @returns {HTMLInputElement[]}
+   */
+  function checkboxGroup(box) {
+    const visible = (list) => list.filter(b => !b.disabled && OriginFillDetector.isVisible(b));
+    if (box.name) {
+      const scope = box.form || (box.getRootNode().querySelectorAll ? box.getRootNode() : document);
+      const named = visible(Array.from(scope.querySelectorAll(`input[type="checkbox"][name="${CSS.escape(box.name)}"]`)));
+      if (named.length > 1) return named;
+    }
+    const list = box.closest('fieldset, [role="group"], ul, ol');
+    if (list && !list.querySelector('input:not([type="checkbox"]):not([type="hidden"]), select, textarea')) {
+      const boxes = visible(Array.from(list.querySelectorAll('input[type="checkbox"]')));
+      if (boxes.length > 1 && boxes.length <= 30) return boxes;
+    }
+    return [box];
+  }
+
+  /**
+   * The question a group of options answers when it has no <legend>: the text just before its
+   * options, inside or next to their container (Lever's "Pronouns" above its tick boxes,
+   * Ashby's "Gender" above its radio buttons).
+   * @param {HTMLElement[]} inputs - The options
+   * @returns {string}
+   */
+  function groupQuestionText(inputs) {
+    const fromMarkup = groupQuestion(inputs[0]);
+    if (fromMarkup) return fromMarkup;
+
+    const skip = 'input, select, textarea, button, script, style, [aria-hidden="true"]';
+    const usable = (text) => {
+      const clean = OriginFillDom.cleanLabel(text);
+      return clean && !/^[\s\d+()\-–—.,:;*#/\\|]*$/.test(clean) && clean.length <= 300 ? clean : '';
+    };
+    let container = commonAncestor(inputs);
+    for (let depth = 0; container && container !== document.body && depth < 4; depth++) {
+      // <fieldset><label>Gender</label><div>…options…</div></fieldset>
+      const lead = [];
+      for (const child of container.children) {
+        if (inputs.some(input => child.contains(input))) break;
+        lead.push(child);
+      }
+      const before = usable(lead.map(el => OriginFillDetector.shownText(el, skip)).join(' '));
+      if (before) return before;
+      // <div class="label">Pronouns</div><ul>…options…</ul>
+      const prev = container.previousElementSibling;
+      if (prev && !prev.querySelector('input:not([type="hidden"]), select, textarea')) {
+        const text = usable(OriginFillDetector.shownText(prev, skip));
+        if (text) return text;
+      }
+      container = container.parentElement;
+    }
+    return '';
+  }
+
+  function commonAncestor(elements) {
+    let node = elements[0].parentElement;
+    while (node && !elements.every(el => node.contains(el))) node = node.parentElement;
+    return node;
+  }
+
+  /**
    * Repeating fields without an explicit entry number get one by position.
    */
   function assignEntryIndexes(fields) {
@@ -178,6 +269,21 @@ var OriginFillGeneric = (() => {
       case 'radio': {
         const checked = field.parts.radios.find(r => r.checked);
         return checked ? radioLabel(checked) : null;
+      }
+      case 'checkboxGroup': {
+        const ticked = field.parts.checkboxes.filter(b => b.checked).map(radioLabel);
+        return ticked.length ? ticked.join(', ') : null;
+      }
+      case 'ariaRadio':
+      case 'buttonChoice':
+      case 'ariaCheckbox': {
+        if (field.control === 'ariaCheckbox' && field.parts.options.length === 1) return isPicked(field.parts.options[0]);
+        const picked = field.parts.options.filter(isPicked).map(optionText);
+        return picked.length ? picked.join(', ') : null;
+      }
+      case 'listbox': {
+        const shown = OriginFillDom.cleanLabel(el.matches('input') ? el.value : OriginFillDom.getText(el));
+        return shown && !/^(select|choose|please select|--)/i.test(shown) ? shown : null;
       }
       case 'select':
         return el.value ? (el.options[el.selectedIndex]?.textContent.trim() || el.value) : null;
@@ -222,6 +328,17 @@ var OriginFillGeneric = (() => {
           return await OriginFillDom.setCheckbox(element, value === true || /^(true|yes|y|1)$/i.test(String(value)));
         case 'radio':
           return await OriginFillDom.chooseRadio(field.parts.radios, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)), radioLabel);
+        case 'checkboxGroup':
+          return await OriginFillDom.chooseCheckboxes(field.parts.checkboxes, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)), radioLabel);
+        case 'ariaRadio':
+        case 'buttonChoice':
+          return await chooseOption(field, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)));
+        case 'ariaCheckbox':
+          return field.parts.options.length === 1
+            ? await OriginFillDom.setCheckbox(field.parts.options[0], value === true || /^(true|yes|y|1)$/i.test(String(value)))
+            : await OriginFillDom.chooseCheckboxes(field.parts.options, candidates.map(String), optionText);
+        case 'listbox':
+          return await fillListboxButton(field, candidates, { allowOther });
         case 'richtext':
           return await OriginFillDom.fillRichText(element, toText(field, value));
         case 'native-date':
@@ -314,6 +431,186 @@ var OriginFillGeneric = (() => {
   /**
    * Type-to-search comboboxes (react-select and friends): type, wait for options, click one.
    */
+  // ─── Questions without form controls ───────────────────────────
+
+  /**
+   * Choice questions built from ARIA roles or buttons instead of form controls: role=radio
+   * options (Google Forms, React UI kits), role=checkbox boxes, and Yes / No button pairs.
+   */
+  function collectChoiceWidgets(root, profile, results) {
+    const groups = new Map(); // container → { control, options }
+    OriginFillDom.deepQueryAll(root, '[role="radio"], [role="checkbox"]').forEach(el => {
+      if (el.matches('input') || el.closest('#originfill-panel-host') || !OriginFillDetector.isVisible(el)) return;
+      const role = el.getAttribute('role');
+      const container = el.closest(role === 'radio' ? '[role="radiogroup"]' : '[role="group"], [role="list"], fieldset') ||
+        (el.parentElement && el.parentElement.parentElement);
+      // Real radio buttons dressed up with roles are handled as radio buttons, unless those are
+      // hidden helpers and the role elements are what people click (Workable)
+      if (!container || container.querySelector('input[type="radio"]:not([aria-hidden="true"]), input[type="checkbox"]:not([aria-hidden="true"])')) return;
+      if (!groups.has(container)) groups.set(container, { control: role === 'radio' ? 'ariaRadio' : 'ariaCheckbox', options: [] });
+      groups.get(container).options.push(el);
+    });
+
+    OriginFillDom.deepQueryAll(root, 'button, [role="button"]').forEach(button => {
+      const container = button.parentElement;
+      if (!container || groups.has(container) || !/^(yes|no)$/i.test(OriginFillDom.getText(button))) return;
+      const buttons = Array.from(container.children).filter(b => b.matches('button, [role="button"]') && OriginFillDetector.isVisible(b));
+      const texts = buttons.map(b => OriginFillDom.getText(b).toLowerCase());
+      if (buttons.length < 2 || buttons.length > 4 || !texts.includes('yes') || !texts.includes('no')) return;
+      if (container.querySelector('input:not([type="hidden"]), select, textarea')) return;
+      groups.set(container, { control: 'buttonChoice', options: buttons });
+    });
+
+    groups.forEach(({ control, options }, container) => {
+      const single = control === 'ariaCheckbox' && options.length === 1;
+      const label = single
+        ? (ariaName(options[0]) || OriginFillDetector.getInputLabel(options[0]))
+        : (ariaName(container) || groupQuestionText(options));
+      if (!label) return;
+      const contextText = `${label} ${options.map(optionText).join(' ')}`;
+      const classified = OriginFillFieldMapper.classifyText({ label, control: single ? 'checkbox' : 'text' });
+      const saved = !classified.fieldType && profile ? OriginFillFieldMapper.findSavedAnswer(profile, label) : null;
+      const common = !classified.fieldType ? OriginFillFAQ.match(label, contextText) : null;
+      if (!classified.fieldType && !saved && !common) return;
+      results.push({
+        element: options[0],
+        wrapper: container,
+        control,
+        controls: options,
+        parts: { options },
+        dropZone: null,
+        label,
+        contextText,
+        automationId: '',
+        fieldType: classified.fieldType,
+        required: [container, ...options].some(el => el.getAttribute('aria-required') === 'true'),
+        section: OriginFillFieldMapper.SECTION_OF_FIELD[classified.fieldType] || null,
+        index: null,
+        entry: null,
+        profilePath: OriginFillFieldMapper.FIELD_TO_PROFILE[classified.fieldType] || null,
+        inputType: single ? 'checkbox' : 'radio',
+        confidence: classified.confidence,
+        source: 'generic'
+      });
+    });
+  }
+
+  /**
+   * Dropdowns drawn as a button with a pop-up list (MUI, Radix, Headless UI): role=combobox
+   * or aria-haspopup=listbox on something that isn't an input.
+   */
+  function collectListboxButtons(root, profile, results) {
+    const triggers = '[aria-haspopup="listbox"]:not(input):not(select), [role="combobox"]:not(input):not(select), ' +
+      'input[readonly][aria-haspopup="listbox"], input[readonly][role="combobox"]';
+    OriginFillDom.deepQueryAll(root, triggers).forEach(trigger => {
+      if (trigger.closest(WIDGET.container) || trigger.closest('.iti') || trigger.querySelector('input, select, textarea')) return;
+      if (!OriginFillDetector.isVisible(trigger) || results.some(f => (f.controls || [f.element]).includes(trigger))) return;
+      const label = OriginFillDetector.getInputLabel(trigger);
+      if (!label) return;
+      const classified = OriginFillFieldMapper.classifyText({ label, control: 'text' });
+      const saved = !classified.fieldType && profile ? OriginFillFieldMapper.findSavedAnswer(profile, label) : null;
+      const common = !classified.fieldType ? OriginFillFAQ.match(label, '') : null;
+      if (!classified.fieldType && !saved && !common) return;
+      results.push({
+        element: trigger,
+        wrapper: trigger.parentElement,
+        control: 'listbox',
+        controls: [trigger],
+        parts: null,
+        dropZone: null,
+        label,
+        contextText: '',
+        automationId: '',
+        fieldType: classified.fieldType,
+        required: trigger.getAttribute('aria-required') === 'true',
+        section: OriginFillFieldMapper.SECTION_OF_FIELD[classified.fieldType] || null,
+        index: null,
+        entry: null,
+        profilePath: OriginFillFieldMapper.FIELD_TO_PROFILE[classified.fieldType] || null,
+        inputType: 'select',
+        confidence: classified.confidence,
+        source: 'generic'
+      });
+    });
+  }
+
+  function ariaName(el) {
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const root = el.getRootNode();
+    const text = ids.map(id => ((root.getElementById && root.getElementById(id)) || document.getElementById(id) || {}).textContent || '').join(' ');
+    return OriginFillDom.cleanLabel(text || el.getAttribute('aria-label') || '');
+  }
+
+  function optionText(el) {
+    return OriginFillDom.cleanLabel(el.getAttribute('aria-label') || OriginFillDom.getText(el) || el.getAttribute('data-value') || '');
+  }
+
+  /** Whether a role/button option shows as picked. */
+  function isPicked(el) {
+    if ('checked' in el && el.matches('input')) return el.checked;
+    return ['aria-checked', 'aria-pressed', 'aria-selected'].some(a => el.getAttribute(a) === 'true') ||
+      /^(on|checked|active|selected)$/i.test(el.getAttribute('data-state') || '');
+  }
+
+  /**
+   * Click the option of a role=radio group or Yes/No button pair that matches the answer.
+   * Buttons that show no picked state are trusted if their look changed.
+   */
+  async function chooseOption(field, candidates) {
+    const options = field.parts.options.map(el => ({ el, text: optionText(el) }));
+    const match = OriginFillFuzzyMatch.pickOption(options, candidates, { fieldType: field.fieldType });
+    if (!match) return { success: false, note: `No option matches "${candidates[0]}" (options: ${options.map(o => o.text).join(', ')})` };
+    if (isPicked(match.el)) return { success: true, note: '' };
+
+    const before = match.el.className;
+    OriginFillDom.scrollIntoView(match.el);
+    OriginFillDom.click(match.el);
+    const picked = await OriginFillDom.waitFor(() => isPicked(match.el), { timeout: 1200 });
+    if (picked) return { success: true, note: '' };
+    if (match.el.className !== before) return { success: true, note: '' };
+    return { success: true, note: `Clicked "${match.text}" — please check it took` };
+  }
+
+  /**
+   * A dropdown drawn as a button: open it, pick the matching option (or "Other"), and check the
+   * button now shows it.
+   */
+  async function fillListboxButton(field, candidates, { allowOther = false } = {}) {
+    const trigger = field.element;
+    const shown = () => (trigger.matches('input') ? trigger.value : OriginFillDom.getText(trigger)) || '';
+    const shows = (text) => OriginFillFuzzyMatch.isSameText(shown(), text) || shown().toLowerCase().includes(String(text).toLowerCase());
+    OriginFillDom.scrollIntoView(trigger);
+    OriginFillDom.click(trigger);
+
+    const listbox = await OriginFillDom.waitFor(() => {
+      const id = trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns');
+      const root = trigger.getRootNode();
+      const owned = id ? ((root.getElementById && root.getElementById(id)) || document.getElementById(id)) : null;
+      if (owned && OriginFillDom.isVisible(owned)) return owned;
+      return OriginFillDom.deepQueryAll(document, '[role="listbox"]')
+        .find(list => OriginFillDom.isVisible(list) && list.querySelector('[role="option"]')) || null;
+    }, { timeout: 1500 });
+    if (!listbox) return { success: false, note: 'The list did not open', debug: OriginFillDom.sketch(trigger.parentElement, 3) };
+
+    const options = Array.from(listbox.querySelectorAll('[role="option"]'))
+      .filter(o => o.getAttribute('aria-disabled') !== 'true' && OriginFillDom.isVisible(o))
+      .map(el => ({ el, text: optionText(el) }))
+      .filter(o => o.text);
+    const match = OriginFillFuzzyMatch.pickOption(options, candidates.map(String), { fieldType: field.fieldType }) ||
+      (allowOther ? OriginFillFuzzyMatch.pickOtherOption(options) : null);
+    if (!match) {
+      OriginFillDom.pressKey(trigger, 'Escape');
+      return { success: false, note: `No option matches "${candidates[0]}" (e.g. ${options.slice(0, 3).map(o => o.text).join(', ')})` };
+    }
+
+    OriginFillDom.scrollIntoView(match.el);
+    OriginFillDom.click(match.el);
+    const ok = await OriginFillDom.waitFor(() => shows(match.text), { timeout: 1500 });
+    if (!ok) return { success: false, note: `Could not select "${match.text}"` };
+    if (match.confidence === 'other') return { success: true, usedOther: true, note: `"${candidates[0]}" isn't in the list — chose "${match.text}"` };
+    return { success: true, note: match.confidence === 'exact' ? '' : `Selected "${match.text}"` };
+  }
+
   // ─── Searchable lists (Select2, Chosen) ────────────────────────
 
   const WIDGET = Object.freeze({

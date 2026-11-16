@@ -275,59 +275,10 @@ var OriginFillFiller = (() => {
       return row(status, upload.fileName || '—', upload.note, { changed: upload.success });
     }
 
-    // ─── What does the user want here? ───
-    // 1. A Saved Answer the user wrote for this question  2. A Common Question they answered
-    // 3. Profile data. Sensitive questions are only ever answered from 1 or 2.
-    const saved = OriginFillFieldMapper.findSavedAnswer(profile, label);
-    const common = OriginFillFAQ.find(profile, label, field.contextText);
-    const sensitive = OriginFillFieldMapper.isSensitiveText(
-      `${label} | ${OriginFillFieldMapper.hintToWords(field.automationId || '')}`,
-      { isTextarea: field.control === 'textarea' }
-    );
-    const isQuestion = sensitive.isSensitive || !field.fieldType;
-
-    let value;
-    let candidates = null;
-    let answerNote = '';
-
-    if (saved && isQuestion) {
-      value = saved.answer;
-      answerNote = 'From your saved answers';
-    } else if (common && common.answer && isQuestion) {
-      value = common.answer;
-      candidates = common.candidates;
-      answerNote = common.derived ? 'Worked out from your profile — please check' : 'From your common answers';
-    } else if (common && isQuestion) {
-      if (common.short) {
-        return field.required ? row(OriginFillStatus.SKIPPED, '—', 'Add more preferred locations in Settings → Common Questions') : null;
-      }
-      return row(OriginFillStatus.SKIPPED, '—', `Answer "${common.entry.question}" once in Settings → Common Questions`, { faq: faqPrompt(common.entry) });
-    } else if (sensitive.isSensitive) {
-      return row(OriginFillStatus.SKIPPED, '—', sensitive.reason);
-    } else if (!field.fieldType) {
-      // An unrecognised question: only worth reporting when the page requires an answer
-      return field.required
-        ? row(OriginFillStatus.SKIPPED, '—', 'Not in your profile — answer it yourself (or add a Saved Answer)')
-        : null;
-    } else {
-      value = OriginFillFieldMapper.resolveFieldValue(profile, field.fieldType, field.index);
-      if (isEmpty(value) && saved) {
-        value = saved.answer;
-        answerNote = 'From your saved answers';
-      } else if (isEmpty(value) && common && common.answer) {
-        value = common.answer;
-        candidates = common.candidates;
-        answerNote = 'From your common answers';
-      }
-    }
-
-    if (isEmpty(value)) {
-      // Unchecked "I currently work here" with no current job is simply correct
-      if (field.fieldType === 'isCurrent') return null;
-      return field.required || field.source === 'workday-exact'
-        ? row(OriginFillStatus.SKIPPED, '—', missingValueNote(profile, field))
-        : null;
-    }
+    const plan = decide(field, profile);
+    if (plan.ignore) return null;
+    if (plan.skip) return row(OriginFillStatus.SKIPPED, '—', plan.skip.note, plan.skip.faq ? { faq: plan.skip.faq } : {});
+    const { value, candidates, answerNote, common } = plan;
 
     // ─── Already filled? ───
     const existing = typeof adapter.readValue === 'function' ? adapter.readValue(field) : null;
@@ -382,13 +333,114 @@ var OriginFillFiller = (() => {
     return row(status, maskSensitiveValue(value, field.fieldType), notes.filter(Boolean).join('; '), { changed: result.success, followUp, debug });
   }
 
+  /**
+   * What goes in a field, without touching the page: the value and where it came from, or why
+   * it's skipped. 1. A Saved Answer the user wrote for this question  2. A Common Question they
+   * answered  3. Profile data. Sensitive questions are only ever answered from 1 or 2.
+   * @returns {{ value?: any, candidates?: string[]|null, answerNote?: string, common?: Object|null,
+   *   skip?: { note: string, faq?: Object }, ignore?: boolean }}
+   */
+  function decide(field, profile) {
+    const label = field.label || field.automationId || field.fieldType || 'Field';
+    const saved = OriginFillFieldMapper.findSavedAnswer(profile, label);
+    const common = OriginFillFAQ.find(profile, label, field.contextText);
+    const sensitive = OriginFillFieldMapper.isSensitiveText(
+      `${label} | ${OriginFillFieldMapper.hintToWords(field.automationId || '')}`,
+      { isTextarea: field.control === 'textarea' }
+    );
+    const isQuestion = sensitive.isSensitive || !field.fieldType;
+
+    if (saved && isQuestion) return { value: saved.answer, candidates: null, answerNote: 'From your saved answers', common };
+    if (common && common.answer && isQuestion) {
+      return {
+        value: common.answer,
+        candidates: common.candidates,
+        answerNote: common.derived ? 'Worked out from your profile — please check' : 'From your common answers',
+        common
+      };
+    }
+    if (common && isQuestion) {
+      if (common.short) return field.required ? { skip: { note: 'Add more preferred locations in Settings → Common Questions' } } : { ignore: true };
+      return { skip: { note: `Answer "${common.entry.question}" once in Settings → Common Questions`, faq: faqPrompt(common.entry) } };
+    }
+    if (sensitive.isSensitive) return { skip: { note: sensitive.reason } };
+    if (!field.fieldType) {
+      // An unrecognised question: only worth reporting when the page requires an answer
+      return field.required ? { skip: { note: 'Not in your profile — answer it yourself (or add a Saved Answer)' } } : { ignore: true };
+    }
+
+    let value = OriginFillFieldMapper.resolveFieldValue(profile, field.fieldType, field.index);
+    let candidates = null;
+    let answerNote = '';
+    if (isEmpty(value) && saved) {
+      value = saved.answer;
+      answerNote = 'From your saved answers';
+    } else if (isEmpty(value) && common && common.answer) {
+      value = common.answer;
+      candidates = common.candidates;
+      answerNote = 'From your common answers';
+    }
+
+    if (isEmpty(value)) {
+      // Unchecked "I currently work here" with no current job is simply correct
+      if (field.fieldType === 'isCurrent') return { ignore: true };
+      return field.required || field.source === 'workday-exact' ? { skip: { note: missingValueNote(profile, field) } } : { ignore: true };
+    }
+    return { value, candidates, answerNote, common };
+  }
+
+  /**
+   * A dry run: every field OriginFill sees on the page and what it would put there, without
+   * typing, clicking or uploading anything. Also lists labelled controls it doesn't recognise.
+   * @param {Object} profile
+   * @param {string} portalType
+   * @returns {Array<Object>}
+   */
+  function describeFields(profile, portalType) {
+    const adapter = getAdapter(portalType);
+    const fields = adapter.getFields({ profile });
+    const seen = new Set(fields.flatMap(f => f.controls || [f.element]));
+    const rows = fields.map(field => {
+      const isFile = field.fieldType === 'resume' || field.control === 'file';
+      const plan = isFile ? { value: '(your résumé)' } : decide(field, profile);
+      return {
+        label: field.label,
+        fieldType: field.fieldType || null,
+        control: field.control,
+        required: !!field.required,
+        index: field.index ?? null,
+        action: plan.ignore ? 'leave' : plan.skip ? (plan.skip.faq ? 'ask' : 'skip') : 'fill',
+        value: plan.value !== undefined ? maskSensitiveValue(plan.value, field.fieldType) : undefined,
+        note: plan.skip ? plan.skip.note : (plan.answerNote || '')
+      };
+    });
+
+    // Labelled controls no field was made for
+    document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, [role="combobox"], [role="radiogroup"], [role="listbox"]').forEach(el => {
+      if (seen.has(el) || el.closest('#originfill-panel-host') || el.getAttribute('aria-hidden') === 'true' || !OriginFillDom.isVisible(el)) return;
+      // A group box around options already counted isn't a question of its own
+      if (el.matches('[role="radiogroup"], [role="listbox"]') && Array.from(seen).some(c => c && c.nodeType === 1 && el.contains(c))) return;
+      if (el.type === 'radio' && seen.has(el.form && el.name ? el.form.elements[el.name] : null)) return;
+      const label = OriginFillDetector.getInputLabel(el);
+      if (!label) return;
+      seen.add(el);
+      rows.push({
+        label, fieldType: null, control: el.getAttribute('role') || el.type || el.tagName.toLowerCase(),
+        required: el.required || el.getAttribute('aria-required') === 'true', index: null,
+        action: 'unrecognised', note: '', sketch: OriginFillDom.sketch(el.parentElement, 2)
+      });
+    });
+    return rows;
+  }
+
   /** What the report needs to let the person answer a common question on the spot. */
   function faqPrompt(entry) {
     return {
       id: entry.id,
       question: entry.question,
       choices: entry.choices ? Object.keys(entry.choices) : null,
-      placeholder: entry.placeholder || ''
+      placeholder: entry.placeholder || '',
+      multiline: !!entry.multiline
     };
   }
 
@@ -1027,6 +1079,7 @@ ${idx + 1}. tag=${input.tagName}
     getCurrentResults,
     getLastReport,
     refillFields,
+    describeFields,
     captureFieldSnapshot,
     countRestorable,
     restoreFromSnapshot,

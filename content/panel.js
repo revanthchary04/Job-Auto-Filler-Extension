@@ -449,8 +449,9 @@ var OriginFillPanel = (() => {
       const tagText = tag === 'failed' ? 'Failed' : tag === 'attention' ? 'Check' : 'To do';
       btn.innerHTML = `<span class="tag ${tag}">${tagText}</span><span class="name"></span><span class="note"></span>`;
       btn.querySelector('.name').textContent = r.field;
-      const answerable = r.faq && _handlers.onAnswer && !rows.some(o => o !== r && o.faq && o.faq.id === r.faq.id && rows.indexOf(o) < rows.indexOf(r));
-      btn.querySelector('.note').textContent = r.faq && _handlers.onAnswer
+      // A cover letter is too long for the report: that one is written in Settings
+      const answerable = r.faq && !r.faq.multiline && _handlers.onAnswer && !rows.some(o => o !== r && o.faq && o.faq.id === r.faq.id && rows.indexOf(o) < rows.indexOf(r));
+      btn.querySelector('.note').textContent = r.faq && _handlers.onAnswer && !r.faq.multiline
         ? (answerable ? 'Answer once here — OriginFill remembers it:' : 'Answered by the question above')
         : (r.note || '');
       btn.title = r.element ? 'Show this field' : '';

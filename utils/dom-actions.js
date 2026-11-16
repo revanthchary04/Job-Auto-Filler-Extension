@@ -63,6 +63,28 @@ var OriginFillDom = (() => {
   }
 
   /**
+   * querySelectorAll that also looks inside open shadow roots (web components, such as
+   * SmartRecruiters' form fields), in document order.
+   * @param {Document|Element|ShadowRoot} root
+   * @param {string} selector
+   * @returns {Element[]}
+   */
+  function deepQueryAll(root, selector) {
+    const found = Array.from(root.querySelectorAll(selector));
+    if (!Array.from(root.querySelectorAll('*')).some(el => el.shadowRoot)) return found;
+    const out = [];
+    const walk = (node) => {
+      for (let el = node.firstElementChild; el; el = el.nextElementSibling) {
+        if (el.matches(selector)) out.push(el);
+        if (el.shadowRoot) walk(el.shadowRoot);
+        walk(el);
+      }
+    };
+    walk(root.documentElement || root);
+    return out;
+  }
+
+  /**
    * Visible text of an element with whitespace collapsed.
    * @param {Element} el
    * @returns {string}
@@ -79,7 +101,7 @@ var OriginFillDom = (() => {
    */
   function cleanLabel(text) {
     return (text || '')
-      .replace(/\*/g, ' ')
+      .replace(/[*✱∗]/g, ' ')
       .replace(/\(\s*required\s*\)|\brequired\b/gi, ' ')
       .replace(/\s+/g, ' ')
       .replace(/[\s:]+$/, '')
@@ -104,8 +126,8 @@ var OriginFillDom = (() => {
       el.focus({ preventScroll: true });
     } catch (e) { /* not focusable */ }
     if (document.activeElement !== el || !document.hasFocus()) {
-      el.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
-      el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      el.dispatchEvent(new FocusEvent('focus', { bubbles: false, composed: true }));
+      el.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
     }
   }
 
@@ -119,8 +141,8 @@ var OriginFillDom = (() => {
       el.blur();
     } catch (e) { /* not focusable */ }
     if (!nativeBlur) {
-      el.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
-      el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      el.dispatchEvent(new FocusEvent('blur', { bubbles: false, composed: true }));
+      el.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true }));
     }
   }
 
@@ -204,7 +226,7 @@ var OriginFillDom = (() => {
       el.dispatchEvent(keyEvent('keypress', ch));
       if (notCancelled) {
         setNativeValue(el, (el.value || '') + ch);
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' }));
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: ch, inputType: 'insertText' }));
       }
       el.dispatchEvent(keyEvent('keyup', ch));
       if (perKeyDelay) await delay(perKeyDelay);
@@ -246,14 +268,14 @@ var OriginFillDom = (() => {
     scrollIntoView(el);
     focus(el);
     setNativeValue(el, text);
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: text, inputType: 'insertText' }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     await delay(30);
 
     // Masked inputs (phone numbers) sometimes reject a bulk value; type it instead
     if (el.value !== text && digitsOf(el.value) !== digitsOf(text)) {
       setNativeValue(el, '');
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
       await typeText(el, text);
       el.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -291,7 +313,7 @@ var OriginFillDom = (() => {
     const inserted = document.execCommand && document.execCommand('insertText', false, text);
     if (!inserted) {
       el.textContent = text;
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: text, inputType: 'insertText' }));
     }
     blur(el);
     await delay(30);
@@ -350,6 +372,11 @@ var OriginFillDom = (() => {
     scrollIntoView(match.el);
     match.el.click();
     await waitFor(() => isChecked(match.el), { timeout: 1000 });
+    if (!isChecked(match.el) && !('checked' in match.el)) {
+      // role="radio" widgets that listen for the pointer, not click()
+      click(match.el);
+      await waitFor(() => isChecked(match.el), { timeout: 1000 });
+    }
     const ok = isChecked(match.el);
     return { success: ok, note: ok ? '' : 'Radio selection did not stick' };
   }
@@ -527,6 +554,7 @@ var OriginFillDom = (() => {
     chooseCheckboxes,
     selectNativeOption,
     sketch,
+    deepQueryAll,
     base64ToFile,
     attachFile
   });

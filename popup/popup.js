@@ -264,9 +264,9 @@
    * @param {Object} info
    */
   function showDetectedState(info) {
-    const portalName = getPortalDisplayName(info.portalType);
+    const portalName = info.platformName || getPortalDisplayName(info.portalType);
 
-    if (info.portalType === OriginFillPortals.GENERIC) {
+    if (info.portalType === OriginFillPortals.GENERIC && !info.platformName) {
       updateBadge('warning', '⚠️', `${portalName} — field matching may vary`);
     } else {
       updateBadge('success', '✅', `${portalName} detected`);

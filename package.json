@@ -1,11 +1,12 @@
 {
   "name": "originfill",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Chrome extension that fills Workday (and other) job applications from your saved profile.",
   "scripts": {
     "test": "jest",
     "test:e2e": "node tests/e2e/run.js",
-    "package": "node scripts/package.js"
+    "package": "node scripts/package.js",
+    "probe": "node scripts/probe-live.js"
   },
   "repository": {
     "type": "git",

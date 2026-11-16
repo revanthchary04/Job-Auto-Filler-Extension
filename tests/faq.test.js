@@ -108,7 +108,7 @@ describe('Long questions', () => {
     const classify = (label) => OriginFillFieldMapper.classifyText({ label }).fieldType;
     expect(classify('Country/Region of Residence - Please select the country where you currently live')).toBe('country');
     expect(classify('1. Country/Region of Residence')).toBe('country');
-    expect(classify('Current Location')).toBe('city');
+    expect(classify('Current Location')).toBe('currentLocation');
   });
 });
 

@@ -80,6 +80,9 @@ var OriginFillFieldMapper = (() => {
 
   // ─── Keyword → Field Type Detection Rules ─────────────────────
 
+  // Class 10 / 12 exams, asked about separately on Indian forms
+  const SCHOOL_EXAM = /\b(10th|12th|ssc|sslc|hsc|intermediate|puc|matric\w*|class\s*(x|xii|10|12)|higher\s+secondary)\b/;
+
   // The free-text box that goes with a list's "Other" choice
   const OTHER_BOX = /\b(other|others|specify|unlisted|not\s+(listed|found|in\s+(the\s+)?list))\b/;
 
@@ -123,7 +126,15 @@ var OriginFillFieldMapper = (() => {
     { fieldType: 'address2', patterns: [/\baddress\s*(line)?\s*2\b/, /\b(apt|apartment|suite|unit)\b/] },
     { fieldType: 'address', patterns: [/\baddress\s*(line)?\s*1\b/, /\bstreet(\s*address)?\b/, /\b(mailing|home|current|residential|permanent|postal)\s+address\b/, /^address$/],
       exclude: [/\b(e-?mail|web|url|ip|wallet|employer|company|school)\b/] },
-    { fieldType: 'city', patterns: [/\bcity\b/, /\btown\b/, /\bmunicipality\b/, /\bsuburb\b/, /^(current|present)\s+location$/],
+    { fieldType: 'currentLocation', patterns: [
+      /^(current|present|your)\s+location$/,
+      /\bwhere\s+(are|do)\s+you\s+(currently\s+)?(located|based|live|reside|living)\b/,
+      /\bwhat\s+is\s+your\s+(current\s+)?(location|city\s+and\s+country)\b/,
+      /\b(from\s+)?where\s+(do|will|would)\s+you\s+(intend|plan|like|want|be\s+able)\s+to\s+work\b/,
+      /\bcurrent\s+(city\s+and\s+country|place\s+of\s+residence|residential\s+location)\b/,
+      /\blocation\s*\(\s*city\s*,\s*(state|country)/
+    ] },
+    { fieldType: 'city', patterns: [/\bcity\b/, /\btown\b/, /\bmunicipality\b/, /\bsuburb\b/],
       exclude: [/\b(prefer(red|ences?)?|choice|wish|willing)\b/] },
     { fieldType: 'zipCode', patterns: [/\bzip\b/, /\bpostal\b/, /\bpost\s*code\b/, /\bpin\s*code\b/, /\bpincode\b/] },
     { fieldType: 'state', patterns: [/\bstate\b/, /\bprovince\b/, /\bprefecture\b/, /^region$/],
@@ -155,9 +166,10 @@ var OriginFillFieldMapper = (() => {
       exclude: [/\bdegree\s+of\s+(certainty|confidence)\b/, /\b(subject|major|field|speciali[sz]ation|branch|stream|discipline)\b/], excludeLabel: [OTHER_BOX] },
     { fieldType: 'fieldOfStudy', patterns: [/\bmajor\b/, /\bfield\s+of\s+study\b/, /\barea\s+of\s+(study|concentration)\b/, /\bconcentration\b/, /\bdiscipline\b/, /\bspeciali[sz]ation\b/, /\b(course|program(me)?)\s+of\s+study\b/, /\bbranch\b/, /\bstream\b/, /\b(degree|main)\s+subject\b/, /\bsubject\s+of\s+study\b/],
       exclude: [/\b(bank|ifsc|office|micr)\b/], excludeLabel: [OTHER_BOX] },
-    { fieldType: 'gpa', patterns: [/\bgpa\b/, /\bcgpa\b/, /\bgrade\s+point\b/, /\bgrade\s+average\b/, /\boverall\s+result\b/] },
-    { fieldType: 'eduEndMonth', patterns: [/\bmonth\s+of\s+(graduation|passing|completion)\b/, /\b(graduation|passing|completion)\s+month\b/] },
-    { fieldType: 'eduEndYear', patterns: [/\bgraduation\s*(date|year)?\b/, /\bexpected\s+graduation\b/, /\byear\s+of\s+(passing|completion)\b/, /\b(passing|passed\s+out|completion)\s+year\b/] },
+    // School-leaving exams (10th, 12th) are Common Questions, not your degree
+    { fieldType: 'gpa', patterns: [/\bgpa\b/, /\bcgpa\b/, /\bgrade\s+point\b/, /\bgrade\s+average\b/, /\boverall\s+result\b/], exclude: [SCHOOL_EXAM] },
+    { fieldType: 'eduEndMonth', patterns: [/\bmonth\s+of\s+(graduation|passing|completion)\b/, /\b(graduation|passing|completion)\s+month\b/], exclude: [SCHOOL_EXAM] },
+    { fieldType: 'eduEndYear', patterns: [/\bgraduation\s*(date|year)?\b/, /\bexpected\s+graduation\b/, /\byear\s+of\s+(passing|completion)\b/, /\b(passing|passed\s+out|completion)\s+year\b/], exclude: [SCHOOL_EXAM] },
 
     // ─── Dates (meaning depends on the section) ─────────────
     { fieldType: 'startDate', context: ['work', 'education'],
@@ -447,11 +459,14 @@ var OriginFillFieldMapper = (() => {
     if (element.type === 'email') return createResult('email', 'high', inputType);
     if (element.type === 'tel') return createResult('phone', 'high', inputType);
 
-    // File inputs: only résumé / CV uploads
+    // File inputs: only résumé / CV uploads. Boxes that make the site read a résumé and rewrite
+    // the form ("Autofill from resume") are left alone: OriginFill fills the form itself
     if (element.type === 'file') {
       const text = normalizeText(`${label} ${hints.join(' ')}`);
-      const isResume = /\b(resume|résumé|cv|curriculum)\b/.test(text) ||
-        (!/\b(cover|letter|transcript|portfolio|photo|picture|image)\b/.test(text) && /pdf|doc/i.test(element.accept || ''));
+      const parser = /\b(autofill|auto-fill|auto fill|prefill|pre-fill|parse|parsing|import)\b/.test(text);
+      const otherDocument = /\b(cover|letter|transcript|portfolio|photo|photograph|picture|image|certificates?|marksheets?|id\s*proof|aadhaa?r|pan\s*card|passport|signature|supporting|writing\s+sample|work\s+sample)\b/.test(text);
+      const isResume = !parser && (/\b(resume|résumé|cv|curriculum)\b/.test(text) ||
+        (!otherDocument && /pdf|doc/i.test(element.accept || '')));
       return isResume
         ? { fieldType: 'resume', profilePath: 'resume', confidence: 'high', inputType: OriginFillFieldTypes.FILE }
         : { fieldType: null, profilePath: null, confidence: 'none', inputType: OriginFillFieldTypes.FILE };
@@ -803,6 +818,10 @@ var OriginFillFieldMapper = (() => {
         return getWebsites(profile)[i];
       case 'portfolio':
         return getWebsites(profile)[0];
+      case 'currentLocation': {
+        const place = [p.city, p.state, p.country].map(s => String(s || '').trim()).filter(Boolean);
+        return place.length ? place.join(', ') : undefined;
+      }
       case 'referralSource':
         return app.referralSource;
       case 'previouslyEmployed':
@@ -895,6 +914,16 @@ var OriginFillFieldMapper = (() => {
         if (/^(y|yes|true)$/i.test(str)) out.push('Yes', 'True');
         if (/^(n|no|false)$/i.test(str)) out.push('No', 'False');
         break;
+      case 'currentLocation': {
+        const parts = str.split(/\s*,\s*/).filter(Boolean);
+        if (parts.length > 1) {
+          const country = parts[parts.length - 1];
+          const countryKey = COUNTRY_SHORTHANDS[country.toLowerCase()] || country.toLowerCase();
+          out.unshift(parts[0]);
+          out.push(`${parts[0]}, ${country}`, country, ...(COUNTRY_ALIASES[countryKey] || []));
+        }
+        break;
+      }
       case 'skills': {
         const key = (s) => s.toLowerCase().replace(/[^a-z0-9+#]/g, '');
         const group = SKILL_ALIASES.find(names => names.some(n => key(n) === key(str)));

@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.5.0
+
+### Runs on every job platform
+- The ⚡ button now appears by itself on about 30 job platforms: Workday, Greenhouse, Lever, Ashby, SmartRecruiters, Workable, iCIMS, Taleo, SAP SuccessFactors, Oracle Recruiting, Jobvite, Avature, Eightfold, BambooHR, Recruitee, Teamtailor, Personio, Breezy HR, JazzHR, Pinpoint, Rippling, Freshteam, Zoho Recruit, Naukri, Indeed Apply, Internshala, Darwinbox, Keka and Yello. The popup names the platform.
+- New **Use on every website** setting for company career pages and other forms (Google Forms, Microsoft Forms…). Chrome asks for permission once. A small check finds application forms and loads OriginFill only there.
+- The ⚡ button only appears on application forms, not on job searches or newsletter boxes.
+
+### Understands more kinds of forms
+- Fields inside web components (shadow DOM), as on SmartRecruiters.
+- Google-Forms-style option groups (ARIA radio buttons and tick boxes), including ones drawn over hidden radio buttons (Workable).
+- Yes / No button pairs (Ashby and others).
+- Button dropdowns (MUI, Radix, Headless UI) and read-only dropdown inputs (Workable).
+- Tick boxes that answer one question are treated as one question (Lever's pronouns), and radio buttons and tick boxes find their question when it sits above them (Ashby's Gender).
+- Labels skip hidden text (error messages, "No location found") and the ✱ required marker.
+- Upload boxes that make the site read your résumé and rewrite the form ("Autofill from resume") are left alone; certificates, photos and ID proofs never get your résumé.
+
+### More questions answered
+- **Where are you currently located?** and similar get "City, State, Country"; location type-aheads are searched by city.
+- New common questions: pronouns, cover letter, professional summary, driving licence, security clearance, drug test, remote / hybrid / on-site, working US/UK hours, time zone, English level, languages, reason for change, comfort with the salary range, date of birth, marital status, father's name, and for Indian forms 10th / 12th percentage and passing year, backlogs, education gap and "currently serving notice?".
+- **"Do you have experience with React?"** is answered Yes when React is in your skills (the exact skill: React Native doesn't count).
+- "Can you confirm everything is true?" uses your Agreements answer; "Which of our offices…?" uses your preferred locations.
+
+### Tested on live forms
+- New `npm run probe`: a read-only dry run on live application forms. Before → after these changes: Lever 9 → 12 fields filled, Ashby 11 → 12, Greenhouse 15 → 16, Workable 11 (new); what's left are essays and one-off questions.
+
 ## 1.4.1
 
 ### Fixed
