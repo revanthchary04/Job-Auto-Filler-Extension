@@ -1,6 +1,8 @@
 /**
  * OriginFill — Background Service Worker
- * Handles script injection, résumé retrieval, badges, notifications, stats and lifecycle.
+ * Holds everything stored (profiles, résumés, answers to restore) and hands pages only what they
+ * need; finds the frame with the application and starts OriginFill there; badges, notifications,
+ * stats and lifecycle.
  * Runs as a Manifest V3 service worker: it can be stopped at any time, so nothing important
  * lives in memory — per-tab state goes to chrome.storage.session.
  *
@@ -8,293 +10,191 @@
  * @author CharyWorld
  */
 
-// Profiles are encrypted; only extension contexts (this worker, popup, settings) hold the key.
-// Content scripts ask for the decrypted active profile with GET_PROFILE.
-importScripts('../utils/constants.js', '../utils/logger.js', '../storage/encryption.js', '../storage/store.js');
-
-// ─── Constants (duplicated since SW can't access content script globals) ──
-const SW_StorageKeys = Object.freeze({
-  PROFILES: 'originfill_profiles',
-  SETTINGS: 'originfill_settings',
-  SESSION_RECOVERY: 'originfill_session_recovery',
-  STATS: 'originfill_stats',
-  ENCRYPTION_KEY: 'originfill_enc_key',
-  FIRST_RUN: 'originfill_first_run'
-});
-
-const SW_Messages = Object.freeze({
-  PORTAL_DETECTED: 'PORTAL_DETECTED',
-  DETECT_ON_DEMAND: 'DETECT_ON_DEMAND',
-  INJECT_RUNTIME: 'INJECT_RUNTIME',
-  FILL_ALL: 'FILL_ALL',
-  FILL_SECTION: 'FILL_SECTION',
-  FILL_COMPLETE: 'FILL_COMPLETE',
-  FILL_ERROR: 'FILL_ERROR',
-  GET_RESUME: 'GET_RESUME',
-  GET_PROFILE: 'GET_PROFILE',
-  SAVE_FAQ_ANSWER: 'SAVE_FAQ_ANSWER',
-  GET_STATE: 'GET_STATE',
-  SESSION_TIMEOUT: 'SESSION_TIMEOUT',
-  SESSION_RESTORE: 'SESSION_RESTORE',
-  STATS_UPDATED: 'STATS_UPDATED',
-  SHOW_NOTIFICATION: 'SHOW_NOTIFICATION',
-  OPEN_SETTINGS: 'OPEN_SETTINGS',
-  GET_LAST_REPORT: 'GET_LAST_REPORT',
-  PING: 'PING',
-  PONG: 'PONG'
-});
-
-const SW_Portals = Object.freeze({
-  WORKDAY: 'workday',
-  GREENHOUSE: 'greenhouse',
-  LEVER: 'lever',
-  ICIMS: 'icims',
-  TALEO: 'taleo',
-  GENERIC: 'generic',
-  NONE: 'none'
-});
-
-const SW_DefaultSettings = Object.freeze({
-  activeProfileId: '',
-  autoDetect: true,
-  autoFillOnDetect: false,
-  showFloatingButton: true,
-  runEverywhere: false,
-  overwriteExisting: true,
-  showNotifications: true,
-  recoveryEnabled: true,
-  fillDelay: 150,
-  theme: 'system',
-  debugLogging: false,
-  useEncryption: true,
-  usePassphrase: false
-});
-
-const SW_DefaultStats = Object.freeze({
-  totalFills: 0,
-  totalFieldsFilled: 0,
-  totalRecoveries: 0,
-  totalTimeSavedMinutes: 0,
-  portalsUsed: {},
-  fillSuccessRate: 0,
-  lastFillDate: ''
-});
+importScripts(
+  '../utils/constants.js', '../utils/logger.js', '../utils/address.js',
+  '../storage/encryption.js', '../storage/store.js', '../storage/recovery.js'
+);
 
 /** Content scripts in load order — the same list the manifest injects. */
 const CONTENT_SCRIPTS = chrome.runtime.getManifest().content_scripts[0].js;
 
+// Profiles are encrypted; content scripts can't read the storage that holds them and their key,
+// and ask for the active profile with GET_PROFILE
+if (chrome.storage.local.setAccessLevel) {
+  chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
+}
+
 // ─── Extension Lifecycle ─────────────────────────────────────────
 
-/**
- * Handle extension install or update.
- */
 chrome.runtime.onInstalled.addListener(async (details) => {
   console.log(`[OriginFill] Extension ${details.reason}: v${chrome.runtime.getManifest().version}`);
 
   if (details.reason === 'install') {
-    // First install — mark for onboarding
-    await chrome.storage.local.set({ [SW_StorageKeys.FIRST_RUN]: true });
-
-    // Initialize default settings
-    const existingSettings = await getStorageValue(SW_StorageKeys.SETTINGS);
-    if (!existingSettings) {
-      await chrome.storage.local.set({
-        [SW_StorageKeys.SETTINGS]: { ...SW_DefaultSettings }
-      });
-    }
-
-    // Initialize stats
-    const existingStats = await getStorageValue(SW_StorageKeys.STATS);
-    if (!existingStats) {
-      await chrome.storage.local.set({
-        [SW_StorageKeys.STATS]: { ...SW_DefaultStats }
-      });
-    }
-
+    await chrome.storage.local.set({ [OriginFillStorageKeys.FIRST_RUN]: true });
     // Onboarding: the profile is the only setup step
-    openSettings('personal', { welcome: true });
-  }
-
-  if (details.reason === 'update') {
-    console.log(`[OriginFill] Updated from v${details.previousVersion}`);
+    openSettings('personal');
   }
 
   // Tabs opened before this install/update have no (or an orphaned) content script
   reinjectIntoOpenTabs();
   syncEverywhereScript();
+  OriginFillRecovery.purge();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  syncEverywhereScript();
+  OriginFillRecovery.purge();
 });
 
 // ─── Message Router ──────────────────────────────────────────────
 
-/**
- * Handle messages from content scripts and popup.
- * Returns true only when sendResponse will be called asynchronously.
- */
+/** What each message does. Whatever it returns is the reply. */
+const HANDLERS = {
+  // ─── From pages ───
+  [OriginFillMessages.PORTAL_DETECTED]: (data, sender) => updateBadge(sender.tab?.id, data?.type),
+
+  // "Use on every website": the sniffer found an application form in this frame
+  [OriginFillMessages.INJECT_RUNTIME]: async (data, sender) => {
+    const settings = await OriginFillStore.getSettings();
+    return settings.runEverywhere && sender.tab ? ensureRuntime(sender.tab.id, [sender.frameId || 0], { late: false }) : { ok: false };
+  },
+
+  [OriginFillMessages.GET_PROFILE]: getActiveProfileForTab,
+  [OriginFillMessages.SAVE_FAQ_ANSWER]: saveFaqAnswer,
+  [OriginFillMessages.GET_RESUME]: async (data) => {
+    const resume = await getResume(data?.profileId, data?.resumeId);
+    return resume ? { resume } : { resume: null, error: 'No résumé saved — add one in Settings → Resume' };
+  },
+
+  [OriginFillMessages.FILL_COMPLETE]: (data, sender) => saveLastReport(sender.tab?.id, data),
+  [OriginFillMessages.FILL_ERROR]: (data, sender) => saveLastReport(sender.tab?.id, data),
+  [OriginFillMessages.STATS_UPDATED]: async (data) => { await OriginFillStore.updateStats(data || {}); },
+  [OriginFillMessages.OPEN_SETTINGS]: (data) => openSettings(data?.section || ''),
+
+  [OriginFillMessages.SAVE_ANSWERS]: async (data, sender) => {
+    const settings = await OriginFillStore.getSettings();
+    if (settings.recoveryEnabled === false || sender.tab?.incognito) return;
+    await OriginFillRecovery.save({
+      ...pageOf(data, sender),
+      portal: String(data.portal || ''), visit: String(data.visit || ''),
+      fields: data.fields || {}, blank: data.blank || [], timedOut: !!data.timedOut, tabId: sender.tab?.id
+    });
+  },
+  [OriginFillMessages.FIND_ANSWERS]: async (data, sender) => ({ copy: await OriginFillRecovery.find(pageOf(data, sender)) }),
+  [OriginFillMessages.KEEP_ANSWERS]: (data, sender) => OriginFillRecovery.keepRest(pageOf(data, sender), data.fields),
+  [OriginFillMessages.APPLICATION_SENT]: (data, sender) => OriginFillRecovery.clearApplication(pageOf(data, sender).url, sender.tab?.id),
+  [OriginFillMessages.SESSION_TIMEOUT]: (data, sender) => handleSessionTimeout({ ...data, url: pageOf(data, sender).url }),
+
+  // ─── From the popup ───
+  [OriginFillMessages.FIND_FORM]: async (data, sender) => {
+    if (!isOwnPage(sender)) return { ok: false };
+    const { ok, frames, error, reason } = await ensureRuntime(data.tabId);
+    return ok ? { ok, frameId: pickFrame(frames).frameId } : { ok, error, reason };
+  },
+  [OriginFillMessages.GET_LAST_REPORT]: (data, sender) => (isOwnPage(sender) ? loadLastReport(data?.tabId) : null),
+
+  [OriginFillMessages.PING]: () => ({ type: OriginFillMessages.PONG, timestamp: Date.now() })
+};
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const { type, data } = message || {};
-  const tabId = sender.tab?.id;
-
-  switch (type) {
-    // ─── Portal Detection ────────────────
-    case SW_Messages.PORTAL_DETECTED:
-      if (tabId && data) updateBadge(tabId, data.type);
-      return false;
-
-    // "Use on every website": the sniffer found an application form in this page
-    case SW_Messages.INJECT_RUNTIME:
-      if (data?.fromSniffer && tabId) {
-        getStorageValue(SW_StorageKeys.SETTINGS)
-          .then(s => (s && s.runEverywhere ? ensureRuntime(tabId, sender.frameId || undefined) : { ok: false }))
-          .then(sendResponse, err => sendResponse({ ok: false, error: err.message }));
-        return true;
-      }
-    // falls through
-    case SW_Messages.DETECT_ON_DEMAND:
-      resolveTabId(data?.tabId ?? message.tabId)
-        .then(id => id ? ensureRuntime(id) : { ok: false, error: 'No active tab' })
-        .then(sendResponse, err => sendResponse({ ok: false, error: err.message }));
-      return true;
-
-    // ─── Active profile (decrypted here, never in the page) ────
-    case SW_Messages.GET_PROFILE:
-      getActiveProfileForTab()
-        .then(sendResponse, err => sendResponse({ profile: null, error: err.message }));
-      return true;
-
-    // ─── A common question answered in the page's report ────
-    case SW_Messages.SAVE_FAQ_ANSWER:
-      saveFaqAnswer(data)
-        .then(sendResponse, err => sendResponse({ ok: false, error: err.message }));
-      return true;
-
-    // ─── Résumé (extension IndexedDB) ────
-    case SW_Messages.GET_RESUME:
-      getResume(data?.profileId, data?.resumeId)
-        .then(resume => sendResponse(resume ? { resume } : { resume: null, error: 'No résumé saved — add one in Settings → Resume' }))
-        .catch(err => sendResponse({ resume: null, error: err.message }));
-      return true;
-
-    // ─── Fill Events ─────────────────────
-    case SW_Messages.FILL_COMPLETE:
-    case SW_Messages.FILL_ERROR:
-      if (tabId && data) saveLastReport(tabId, data);
-      return false;
-
-    case SW_Messages.GET_LAST_REPORT:
-      loadLastReport(data?.tabId).then(sendResponse, () => sendResponse(null));
-      return true;
-
-    // Legacy: popup asking the background to forward a fill or restore
-    case SW_Messages.FILL_ALL:
-    case SW_Messages.FILL_SECTION:
-    case SW_Messages.SESSION_RESTORE:
-      resolveTabId(tabId || data?.tabId || message.tabId)
-        .then(async id => {
-          if (!id) return { started: false, error: 'No active tab' };
-          const runtime = await ensureRuntime(id);
-          if (!runtime.ok) return { started: false, error: runtime.error };
-          return chrome.tabs.sendMessage(id, { type, data });
-        })
-        .then(sendResponse, err => sendResponse({ started: false, error: err.message }));
-      return true;
-
-    // ─── Session Timeout ─────────────────
-    case SW_Messages.SESSION_TIMEOUT:
-      handleSessionTimeout(data);
-      return false;
-
-    // ─── Stats Update ────────────────────
-    case SW_Messages.STATS_UPDATED:
-      updateStats(data || {});
-      return false;
-
-    // ─── Notifications ───────────────────
-    case SW_Messages.SHOW_NOTIFICATION:
-      showNotification(data || {});
-      return false;
-
-    case SW_Messages.OPEN_SETTINGS:
-      openSettings(data?.section || '');
-      return false;
-
-    // ─── Ping (health check) ─────────────
-    case SW_Messages.PING:
-      sendResponse({ type: SW_Messages.PONG, timestamp: Date.now() });
-      return false;
-  }
-
-  return false;
+  const handler = HANDLERS[type];
+  if (!handler) return false;
+  Promise.resolve()
+    .then(() => handler(data, sender))
+    .then(result => sendResponse(result ?? null), error => sendResponse({ ok: false, error: error.message, reason: error.code }));
+  return true;
 });
 
-// ─── Script Injection ────────────────────────────────────────────
-
-/**
- * Helper to determine if a URL is restricted from script injection.
- * @param {string} url
- * @returns {boolean}
- */
-function isRestrictedUrl(url) {
-  if (!url) return false; // Unknown without the tabs permission — let executeScript decide
-  return url.startsWith('chrome://') ||
-         url.startsWith('chrome-extension://') ||
-         url.startsWith('edge://') ||
-         url.startsWith('about:') ||
-         url.startsWith('devtools://') ||
-         url.startsWith('view-source:') ||
-         url.startsWith('https://chromewebstore.google.com') ||
-         url.startsWith('https://chrome.google.com/webstore');
+/** Popup or settings page, as opposed to a content script. */
+function isOwnPage(sender) {
+  return String(sender.url || '').startsWith(chrome.runtime.getURL(''));
 }
 
+/** The page a content script speaks for. Its address has to be on the site it runs on. */
+function pageOf(data, sender) {
+  const url = new URL(String(data?.url || ''));
+  if (url.origin !== sender.origin) throw new Error('Not the address of this page');
+  return { url: url.href, step: String(data.step || '').slice(0, 80) };
+}
+
+// ─── Starting OriginFill in a Page ───────────────────────────────
+
 /**
- * Whether the tab's content script is alive and answering.
+ * What OriginFill says about each frame of a tab it may access, the page itself first. Job
+ * sites and company pages often embed the application form in a frame.
  * @param {number} tabId
- * @returns {Promise<boolean>}
+ * @param {number[]} [frameIds] - Only these
+ * @returns {Promise<Array<{ frameId: number, running: boolean, controls?: number }>>}
  */
-async function pingTab(tabId, frameId) {
-  try {
-    const options = frameId !== undefined ? { frameId } : undefined;
-    const response = await chrome.tabs.sendMessage(tabId, { type: SW_Messages.PING }, options);
-    return !!response;
-  } catch (e) {
-    return false;
-  }
+async function lookIntoFrames(tabId, frameIds) {
+  const results = await chrome.scripting.executeScript({
+    target: frameIds ? { tabId, frameIds } : { tabId, allFrames: true },
+    injectImmediately: true, // Don't wait for a slow advertisement to load
+    func: () => (window.__originfillSummary
+      ? { running: true, ...window.__originfillSummary() }
+      : { running: false, controls: document.querySelectorAll('input, select, textarea').length })
+  });
+  return results.filter(r => r.result).map(r => ({ frameId: r.frameId, ...r.result })).sort((a, b) => a.frameId - b.frameId);
 }
 
+/** Tabs being worked on: two callers at once must not start OriginFill twice. */
+const starting = new Map();
+
 /**
- * Make sure OriginFill is running in a tab, injecting it when needed (pages opened before the
- * extension was installed/updated, or sites outside the built-in list via activeTab).
+ * Make sure OriginFill is running in a tab, injecting it where needed (pages opened before the
+ * extension was installed or updated, sites outside the built-in list, frames).
  *
  * @param {number} tabId
- * @returns {Promise<{ ok: boolean, injected?: boolean, error?: string }>}
+ * @param {number[]} [frameIds] - Only in these frames; by default in every frame with a form
+ * @param {{ late?: boolean }} [options] - late: the page was open before, so its form isn't new
+ *   to the person and "Auto-fill each new page" leaves it alone
+ * @returns {Promise<{ ok: boolean, frames?: Object[], error?: string, reason?: string }>}
  */
-async function ensureRuntime(tabId, frameId) {
-  if (await pingTab(tabId, frameId)) return { ok: true, injected: false };
+function ensureRuntime(tabId, frameIds, { late = true } = {}) {
+  const run = (starting.get(tabId) || Promise.resolve()).then(() => startRuntime(tabId, frameIds, late));
+  starting.set(tabId, run);
+  run.finally(() => { if (starting.get(tabId) === run) starting.delete(tabId); });
+  return run;
+}
 
+async function startRuntime(tabId, frameIds, late) {
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (isRestrictedUrl(tab.url || '')) {
-      return { ok: false, error: 'OriginFill can\'t run on this page.', reason: 'restricted_url' };
+    let frames = await lookIntoFrames(tabId, frameIds);
+    const missing = frames.filter(f => !f.running && (frameIds || f.frameId === 0 || f.controls > 0)).map(f => f.frameId);
+    if (missing.length > 0) {
+      const target = { tabId, frameIds: missing };
+      await chrome.scripting.executeScript({ target, injectImmediately: true, args: [late], func: (isLate) => { window.__originfillLate = isLate; } });
+      await chrome.scripting.executeScript({ target, files: CONTENT_SCRIPTS, injectImmediately: true });
+      frames = await lookIntoFrames(tabId, frameIds);
     }
-
-    // An application form inside an embedded frame gets OriginFill in that frame
-    const target = frameId ? { tabId, frameIds: [frameId] } : { tabId };
-    // A fresh boot token lets init.js replace an orphaned copy left by an extension update
-    await chrome.scripting.executeScript({
-      target,
-      func: () => { window.__originfillBootToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
-    });
-    await chrome.scripting.executeScript({ target, files: CONTENT_SCRIPTS });
+    if (frames.some(f => f.running)) return { ok: true, frames };
+    return { ok: false, error: 'OriginFill didn\'t start on this page. Reload it and try again.', reason: 'no_response' };
   } catch (err) {
-    console.warn('[OriginFill][SW] Injection failed:', err.message);
-    return { ok: false, error: 'OriginFill can\'t access this page. Reload it and try again.', reason: 'injection_failed' };
+    console.warn('[OriginFill][SW] Can\'t reach the page:', err.message);
+    return { ok: false, error: 'OriginFill can\'t access this page. Reload it and try again.', reason: 'no_access' };
   }
+}
 
-  // Give init.js a moment to register its listeners
-  for (let i = 0; i < 10; i++) {
-    if (await pingTab(tabId, frameId)) return { ok: true, injected: true };
-    await new Promise(r => setTimeout(r, 100));
+/** The frame a person means by "this page": the one with the application in it. */
+function pickFrame(frames) {
+  const score = (f) => {
+    if (!f.running) return -1;
+    const inSight = f.width >= 200 && f.height >= 80;
+    return (f.filling ? 1e6 : 0) + (inSight ? (f.application ? 1e4 : 0) + Math.min(f.fieldCount, 500) : 0) + (f.frameId === 0 ? 0.5 : 0);
+  };
+  return [...frames].sort((a, b) => score(b) - score(a))[0];
+}
+
+/** Start again in job portal tabs that were open before this install or update. */
+async function reinjectIntoOpenTabs() {
+  try {
+    const patterns = chrome.runtime.getManifest().content_scripts.flatMap(entry => entry.matches);
+    const tabs = await chrome.tabs.query({ url: patterns });
+    tabs.filter(tab => tab.id && !tab.discarded).forEach(tab => ensureRuntime(tab.id));
+  } catch (err) {
+    console.debug('[OriginFill][SW] Re-inject skipped:', err.message);
   }
-  return { ok: false, error: 'OriginFill didn\'t start on this page. Reload it and try again.', reason: 'no_response' };
 }
 
 // ─── "Use on every website" ──────────────────────────────────────
@@ -309,7 +209,7 @@ const EVERYWHERE_ORIGINS = ['*://*/*'];
  */
 async function syncEverywhereScript() {
   try {
-    const settings = (await getStorageValue(SW_StorageKeys.SETTINGS)) || {};
+    const settings = await OriginFillStore.getSettings();
     const granted = await chrome.permissions.contains({ origins: EVERYWHERE_ORIGINS });
     const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [EVERYWHERE_SCRIPT_ID] });
     const wanted = !!settings.runEverywhere && granted;
@@ -334,44 +234,38 @@ async function syncEverywhereScript() {
 
 chrome.permissions.onAdded.addListener(syncEverywhereScript);
 chrome.permissions.onRemoved.addListener(syncEverywhereScript);
-chrome.runtime.onStartup.addListener(syncEverywhereScript);
+
+// ─── Changes to What's Stored ────────────────────────────────────
+
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[SW_StorageKeys.SETTINGS]) syncEverywhereScript();
+  if (area !== 'local') return;
+  const settings = changes[OriginFillStorageKeys.SETTINGS];
+  if (settings) {
+    syncEverywhereScript();
+    if (settings.newValue && settings.newValue.recoveryEnabled === false) OriginFillRecovery.clearAll();
+  }
+  if (settings || changes[OriginFillStorageKeys.PROFILES]) tellPages();
 });
 
-/**
- * Re-inject into already-open job portal tabs after install/update.
- */
-async function reinjectIntoOpenTabs() {
-  try {
-    const patterns = chrome.runtime.getManifest().content_scripts.flatMap(entry => entry.matches);
-    const tabs = await chrome.tabs.query({ url: patterns });
-    for (const tab of tabs) {
-      if (tab.id && !tab.discarded) ensureRuntime(tab.id).catch(() => {});
-    }
-  } catch (err) {
-    console.debug('[OriginFill][SW] Re-inject skipped:', err.message);
-  }
-}
-
-async function resolveTabId(tabId) {
-  if (tabId) return tabId;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab?.id || null;
+/** Pages can't watch the storage themselves. */
+async function tellPages() {
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  tabs.forEach(tab => chrome.tabs.sendMessage(tab.id, { type: OriginFillMessages.DATA_CHANGED }).catch(() => {}));
 }
 
 // ─── Profile & Résumés ───────────────────────────────────────────
 
 /**
  * The active profile and settings, for a content script about to fill a page.
- * @returns {Promise<{ profile: Object|null, settings: Object }>}
+ * @returns {Promise<{ profile: Object|null, settings: Object, error?: string }>}
  */
 async function getActiveProfileForTab() {
   const settings = await OriginFillStore.getSettings();
-  const profiles = await OriginFillStore.getProfiles();
-  const profile = profiles.find(p => p.id === settings.activeProfileId) ||
-    profiles.find(p => p.isDefault) || profiles[0] || null;
-  return { profile, settings };
+  try {
+    return { profile: await OriginFillStore.getActiveProfile(), settings };
+  } catch (error) {
+    return { profile: null, settings, error: error.message, reason: error.code };
+  }
 }
 
 /**
@@ -382,12 +276,12 @@ async function getActiveProfileForTab() {
  */
 async function saveFaqAnswer(data) {
   const id = String(data?.id || '');
-  const answer = String(data?.answer || '').trim().slice(0, 200);
+  const answer = String(data?.answer || '').trim().slice(0, 2000);
   if (!/^[A-Za-z0-9]{1,40}$/.test(id) || !answer) return { ok: false, error: 'Invalid answer' };
 
-  const { profile } = await getActiveProfileForTab();
+  const profile = await OriginFillStore.getActiveProfile();
   if (!profile) return { ok: false, error: 'No profile' };
-  await OriginFillStore.replaceProfileFields(profile.id, { faq: { ...(profile.faq || {}), [id]: answer } });
+  await OriginFillStore.updateAnswers(profile.id, { faq: { [id]: answer } });
   return { ok: true };
 }
 
@@ -412,9 +306,8 @@ async function getResume(profileId, resumeId) {
 // ─── Per-Tab Last Report ─────────────────────────────────────────
 
 async function saveLastReport(tabId, report) {
-  try {
-    await chrome.storage.session.set({ [`lastReport_${tabId}`]: report });
-  } catch (e) { /* session storage full or unavailable */ }
+  if (!tabId || !report) return;
+  await chrome.storage.session.set({ [`lastReport_${tabId}`]: report }).catch(() => {}); // Full or unavailable
 }
 
 async function loadLastReport(tabId) {
@@ -437,21 +330,18 @@ chrome.tabs.onRemoved.addListener((tabId) => {
  * @param {string|null} portalType
  */
 function updateBadge(tabId, portalType) {
-  if (!portalType || portalType === SW_Portals.NONE) {
-    chrome.action.setBadgeText({ text: '', tabId }).catch(() => {});
-    return;
-  }
+  if (!tabId || !portalType || portalType === OriginFillPortals.NONE) return;
 
   const badgeConfig = {
-    [SW_Portals.WORKDAY]:    { text: 'W', color: '#2563EB' },
-    [SW_Portals.GREENHOUSE]: { text: 'G', color: '#16A34A' },
-    [SW_Portals.LEVER]:      { text: 'L', color: '#7C3AED' },
-    [SW_Portals.ICIMS]:      { text: 'I', color: '#D97706' },
-    [SW_Portals.TALEO]:      { text: 'T', color: '#0891B2' },
-    [SW_Portals.GENERIC]:    { text: '•', color: '#6B7280' }
+    [OriginFillPortals.WORKDAY]:    { text: 'W', color: '#2563EB' },
+    [OriginFillPortals.GREENHOUSE]: { text: 'G', color: '#16A34A' },
+    [OriginFillPortals.LEVER]:      { text: 'L', color: '#7C3AED' },
+    [OriginFillPortals.ICIMS]:      { text: 'I', color: '#D97706' },
+    [OriginFillPortals.TALEO]:      { text: 'T', color: '#0891B2' },
+    [OriginFillPortals.GENERIC]:    { text: '•', color: '#6B7280' }
   };
 
-  const config = badgeConfig[portalType] || badgeConfig[SW_Portals.GENERIC];
+  const config = badgeConfig[portalType] || badgeConfig[OriginFillPortals.GENERIC];
 
   chrome.action.setBadgeText({ text: config.text, tabId }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ color: config.color, tabId }).catch(() => {});
@@ -462,10 +352,10 @@ function updateBadge(tabId, portalType) {
 /**
  * Show a Chrome notification.
  *
- * @param {{ title: string, message: string, url?: string }} data
+ * @param {{ title: string, message: string, url?: string }} data - `url` opens on a click
  */
 async function showNotification(data) {
-  const settings = await getStorageValue(SW_StorageKeys.SETTINGS) || SW_DefaultSettings;
+  const settings = await OriginFillStore.getSettings();
   if (settings.showNotifications === false) return;
 
   const notificationId = 'originfill_' + Date.now();
@@ -497,55 +387,42 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
   chrome.notifications.clear(notificationId);
 });
 
-// ─── Session Timeout Handling ────────────────────────────────────
-
 /**
- * Handle a session timeout event from content script.
- *
- * @param {Object} data - Timeout details
+ * Tell the person their session ended and what they typed is safe.
+ * @param {{ url: string, portal?: string, method?: string }} data
  */
-async function handleSessionTimeout(data = {}) {
-  console.log('[OriginFill] Session timeout:', data.method);
-
-  showNotification({
+function handleSessionTimeout({ url, portal, method }) {
+  console.log('[OriginFill] Session timeout:', method);
+  return showNotification({
     title: 'Session expired — your answers are saved',
-    message: `Your ${getPortalName(data.portal)} session ended. Sign back in and open the application: OriginFill will offer to restore what you typed.`,
-    url: data.url
+    message: `Your ${getPortalName(portal)} session ended. Sign back in and open the application: OriginFill will offer to restore what you typed.`,
+    url
   });
 }
 
 // ─── Settings Page ───────────────────────────────────────────────
 
 /**
- * Open (or focus) the settings page at a section.
- * @param {string} section
- * @param {{ welcome?: boolean }} [options]
+ * Open the settings page at a section, or go to it in the tab that has it open. That tab is
+ * never reloaded: it can hold edits that aren't saved yet.
+ * @param {string} [section]
  */
-async function openSettings(section, { welcome = false } = {}) {
-  const base = chrome.runtime.getURL('settings/settings.html');
-  const url = `${base}${welcome ? '?welcome=1' : ''}${section ? `#${section}` : ''}`;
+async function openSettings(section) {
+  const page = chrome.runtime.getURL('settings/settings.html');
+  const url = section ? `${page}#${section}` : page;
   try {
-    const [existing] = await chrome.tabs.query({ url: `${base}*` });
+    const [existing] = await chrome.tabs.query({ url: `${page}*` });
     if (existing) {
-      await chrome.tabs.update(existing.id, { url, active: true });
+      const move = section && url !== existing.url && existing.url.split('#')[0] === page;
+      await chrome.tabs.update(existing.id, { active: true, ...(move ? { url } : {}) });
       await chrome.windows.update(existing.windowId, { focused: true });
       return;
     }
   } catch (e) { /* fall through to a new tab */ }
-  chrome.tabs.create({ url });
+  await chrome.tabs.create({ url });
 }
 
 // ─── Helper Functions ────────────────────────────────────────────
-
-/**
- * Get storage value by key.
- * @param {string} key
- * @returns {Promise<any>}
- */
-async function getStorageValue(key) {
-  const result = await chrome.storage.local.get(key);
-  return result[key] ?? null;
-}
 
 /**
  * Get display name for a portal type.
@@ -554,41 +431,13 @@ async function getStorageValue(key) {
  */
 function getPortalName(type) {
   const names = {
-    workday: 'Workday',
-    greenhouse: 'Greenhouse',
-    lever: 'Lever',
-    icims: 'iCIMS',
-    taleo: 'Taleo',
-    generic: 'job portal',
-    none: 'job portal'
+    [OriginFillPortals.WORKDAY]: 'Workday',
+    [OriginFillPortals.GREENHOUSE]: 'Greenhouse',
+    [OriginFillPortals.LEVER]: 'Lever',
+    [OriginFillPortals.ICIMS]: 'iCIMS',
+    [OriginFillPortals.TALEO]: 'Taleo'
   };
   return names[type] || 'job portal';
-}
-
-/**
- * Update usage stats.
- * @param {Object} delta
- */
-async function updateStats(delta) {
-  const stats = { ...SW_DefaultStats, ...(await getStorageValue(SW_StorageKeys.STATS) || {}) };
-
-  if (delta.totalFills) stats.totalFills += delta.totalFills;
-  if (delta.totalFieldsFilled) stats.totalFieldsFilled += delta.totalFieldsFilled;
-  if (delta.totalRecoveries) stats.totalRecoveries += delta.totalRecoveries;
-  if (delta.totalTimeSavedMinutes) stats.totalTimeSavedMinutes += delta.totalTimeSavedMinutes;
-  if (delta.portal) {
-    stats.portalsUsed = stats.portalsUsed || {};
-    stats.portalsUsed[delta.portal] = (stats.portalsUsed[delta.portal] || 0) + 1;
-  }
-  if (delta.fillSuccessRate !== undefined && delta.totalFills) {
-    const total = stats.totalFills || 1;
-    stats.fillSuccessRate = (
-      (stats.fillSuccessRate * (total - 1) + delta.fillSuccessRate) / total
-    );
-  }
-
-  if (delta.totalFills) stats.lastFillDate = new Date().toISOString();
-  await chrome.storage.local.set({ [SW_StorageKeys.STATS]: stats });
 }
 
 console.log('[OriginFill] Service worker initialized');

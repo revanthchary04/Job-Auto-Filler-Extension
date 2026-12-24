@@ -76,19 +76,10 @@ global.loadExtensionScript = function(filePath) {
   eval(code);
 };
 
-/** Load the content-script bundle in manifest order (constants → … → filler). */
+/** Load the content scripts in manifest order, up to the filler (the rest act on the page). */
 global.loadContentScripts = function(...extra) {
   const root = path.join(__dirname, '..');
-  [
-    'utils/constants.js',
-    'utils/logger.js',
-    'utils/dom-actions.js',
-    'utils/fuzzy-match.js',
-    'utils/field-mapper.js',
-    'content/portals/workday.js',
-    'content/portals/generic.js',
-    'content/detector.js',
-    'content/filler.js',
-    ...extra
-  ].forEach(file => global.loadExtensionScript(path.join(root, file)));
+  const { content_scripts: [{ js }] } = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  [...js.slice(0, js.indexOf('content/filler.js') + 1), ...extra]
+    .forEach(file => global.loadExtensionScript(path.join(root, file)));
 };

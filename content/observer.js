@@ -1,7 +1,7 @@
 /**
- * OriginFill — Multi-Page Form Observer
- * Watches for SPA navigation and new form sections appearing, e.g. Workday moving from
- * "My Information" to "My Experience" without a page load.
+ * OriginFill — Page Watcher
+ * Notices when an application moves to its next step or draws its form without loading a new
+ * page, e.g. Workday going from "My Information" to "My Experience".
  *
  * Content scripts run in an isolated world, so wrapping history.pushState here would never see
  * the page's own calls. Instead every (debounced) DOM change re-checks the URL and current step.
@@ -16,130 +16,90 @@ var OriginFillObserver = (() => {
   /** @type {MutationObserver|null} */
   let _observer = null;
 
-  /** @type {number|null} Debounce timer ID */
-  let _debounceTimer = null;
+  /** @type {number|null} */
+  let _timer = null;
 
-  /** @type {string} Key of the current page/step (URL + step name) */
-  let _lastPageKey = '';
+  /** @type {number} When the page was first seen changing since the last look */
+  let _changedSince = 0;
 
-  /** @type {Object|null} Last page info sent out */
-  let _lastPageInfo = null;
+  /** @type {string} Address and step of the current page */
+  let _pageKey = '';
 
-  /** @type {number} Last known form field count */
-  let _lastFieldCount = 0;
+  /** @type {Object|null} */
+  let _pageInfo = null;
 
-  /** @type {boolean} Observer is active */
-  let _active = false;
+  let _portalType = OriginFillPortals.GENERIC;
+  let _onLook = () => {};
 
-  /** @type {Set<string>} Pages already auto-filled */
-  const _autoFilledPages = new Set();
-
-  /** @type {Object} Stored options reference for dynamic updates */
-  let _options = {
-    onPageChange: () => {},
-    onAutoFill: null,
-    autoFillOnChange: false,
-    profile: null,
-    portalType: OriginFillPortals.GENERIC
-  };
-
-  // ─── Observer Setup ────────────────────────────────────────────
+  // ─── Watching ──────────────────────────────────────────────────
 
   /**
-   * Start observing the page for multi-step form changes.
-   *
-   * @param {Object} [options]
-   * @param {Function} [options.onPageChange] - Callback(pageInfo) when the page/step changes
-   * @param {Function} [options.onAutoFill] - Callback(pageInfo) to fill a new page when auto-fill is on
-   * @param {boolean} [options.autoFillOnChange] - Auto-fill new pages
-   * @param {Object} [options.profile] - Active profile
-   * @param {string} [options.portalType] - Detected portal type
+   * @param {Object} options
+   * @param {string} options.portalType - Detected portal type
+   * @param {(pageInfo: Object, change: { isNewPage: boolean, fieldsChanged: boolean }) => void} options.onLook -
+   *   Called now, and whenever the page has changed
    */
-  function start(options = {}) {
-    if (_active) {
-      OriginFillLogger.debug('Observer already active');
-      return;
-    }
+  function start({ portalType, onLook }) {
+    if (_observer) return;
+    _portalType = portalType;
+    _onLook = onLook;
 
-    _options = {
-      onPageChange: options.onPageChange || (() => {}),
-      onAutoFill: options.onAutoFill || null,
-      autoFillOnChange: options.autoFillOnChange || false,
-      profile: options.profile || null,
-      portalType: options.portalType || OriginFillPortals.GENERIC
-    };
-
-    _observer = new MutationObserver(() => {
-      if (_debounceTimer) clearTimeout(_debounceTimer);
-      _debounceTimer = setTimeout(checkForPageChange, OriginFillTiming.OBSERVER_DEBOUNCE);
-    });
-
-    _observer.observe(document.body, {
-      childList: true,
-      subtree: true
-    });
-
-    window.addEventListener('popstate', checkForPageChange);
-    window.addEventListener('hashchange', checkForPageChange);
-
-    _active = true;
-    OriginFillLogger.info('Multi-page observer started');
-
-    checkForPageChange();
+    _observer = new MutationObserver(queueLook);
+    // The document, not its body: some sites replace the whole body after loading
+    _observer.observe(document, { childList: true, subtree: true });
+    window.addEventListener('popstate', look);
+    window.addEventListener('hashchange', look);
+    window.addEventListener('resize', queueLook); // An embedded frame can start out with no height
+    look();
   }
 
-  /**
-   * Stop the observer and clean up.
-   */
   function stop() {
-    if (_observer) {
-      _observer.disconnect();
-      _observer = null;
-    }
-
-    if (_debounceTimer) {
-      clearTimeout(_debounceTimer);
-      _debounceTimer = null;
-    }
-
-    window.removeEventListener('popstate', checkForPageChange);
-    window.removeEventListener('hashchange', checkForPageChange);
-
-    _active = false;
-    OriginFillLogger.info('Multi-page observer stopped');
+    if (_observer) _observer.disconnect();
+    _observer = null;
+    clearTimeout(_timer);
+    _timer = null;
+    window.removeEventListener('popstate', look);
+    window.removeEventListener('hashchange', look);
+    window.removeEventListener('resize', queueLook);
   }
 
-  // ─── Change Detection ──────────────────────────────────────────
+  /** Look when the page has settled, or after a while if it never does (a ticking clock). */
+  function queueLook() {
+    const now = Date.now();
+    if (!_timer) _changedSince = now;
+    clearTimeout(_timer);
+    const left = _changedSince + OriginFillTiming.OBSERVER_MAX_WAIT - now;
+    _timer = setTimeout(look, Math.max(0, Math.min(OriginFillTiming.OBSERVER_DEBOUNCE, left)));
+  }
 
-  /**
-   * Compare the current URL/step with the last one and react to changes.
-   */
-  function checkForPageChange() {
-    const pageInfo = getPageInfo(_options.portalType);
-    const pageKey = `${window.location.origin}${window.location.pathname}#${pageInfo.pageName}`;
-    const fieldCountChanged = Math.abs(pageInfo.fieldCount - _lastFieldCount) >= 3;
-
-    if (pageKey === _lastPageKey && !fieldCountChanged) return;
-
-    const isNewPage = pageKey !== _lastPageKey;
-    _lastPageKey = pageKey;
-    _lastFieldCount = pageInfo.fieldCount;
-    _lastPageInfo = pageInfo;
+  function look() {
+    clearTimeout(_timer);
+    _timer = null;
+    const pageInfo = getPageInfo(_portalType);
+    const pageKey = keyOf(pageInfo);
+    const isNewPage = pageKey !== _pageKey;
+    const fieldsChanged = isNewPage || pageInfo.fieldCount !== _pageInfo.fieldCount;
+    _pageKey = pageKey;
+    _pageInfo = pageInfo;
 
     if (isNewPage) {
-      OriginFillLogger.info(`Page change detected: "${pageInfo.pageName}"`);
+      OriginFillLogger.info(`Page: "${pageInfo.pageName}"`);
       sendMessage(OriginFillMessages.PAGE_CHANGED, pageInfo);
     }
+    _onLook(pageInfo, { isNewPage, fieldsChanged });
+  }
 
-    _options.onPageChange(pageInfo, { isNewPage });
+  // ─── The Page ──────────────────────────────────────────────────
 
-    // Auto-fill once per page, after the fields have rendered
-    if (_options.autoFillOnChange && _options.onAutoFill && pageInfo.fieldCount > 0 && !_autoFilledPages.has(pageKey)) {
-      _autoFilledPages.add(pageKey);
-      setTimeout(() => {
-        if (!OriginFillFiller.isFilling()) _options.onAutoFill(pageInfo);
-      }, 800);
-    }
+  /**
+   * What makes a page a new one: its address, and its step where the site names steps reliably.
+   * Not its heading, which can change while the person fills the form.
+   */
+  function keyOf({ pageName }) {
+    const { origin, pathname, hash, search } = window.location;
+    const route = /^#!?\//.test(hash) ? hash : '';
+    const step = _portalType === OriginFillPortals.WORKDAY ? pageName : new URLSearchParams(search).get('step') || new URLSearchParams(search).get('page') || '';
+    return `${origin}${pathname}${route}|${step}`;
   }
 
   /**
@@ -150,7 +110,7 @@ var OriginFillObserver = (() => {
   function getPageInfo(portalType) {
     const step = portalType === OriginFillPortals.WORKDAY
       ? OriginFillDetector.getWorkdayStep()
-      : { pageName: detectCurrentPage(portalType), pageNumber: 1, totalPages: 1 };
+      : { pageName: headingOf(), pageNumber: 1, totalPages: 1 };
 
     return {
       ...step,
@@ -159,124 +119,31 @@ var OriginFillObserver = (() => {
     };
   }
 
-  // ─── Profile Update Propagation ────────────────────────────────
-
-  /**
-   * Update the profile used by the observer.
-   * Called when the user switches active profile from the popup.
-   *
-   * @param {Object} newProfile - New active profile
-   */
-  function updateProfile(newProfile) {
-    _options.profile = newProfile;
-    OriginFillLogger.debug('Observer profile updated');
-  }
-
-  /**
-   * Update the portal type (e.g., after re-detection).
-   * @param {string} newPortalType
-   */
-  function updatePortalType(newPortalType) {
-    _options.portalType = newPortalType;
-    OriginFillLogger.debug(`Observer portal type updated: ${newPortalType}`);
-  }
-
-  /**
-   * Update auto-fill settings.
-   * @param {boolean} autoFill
-   */
-  function setAutoFillOnChange(autoFill) {
-    _options.autoFillOnChange = autoFill;
-  }
-
-  // ─── Page Detection ────────────────────────────────────────────
-
-  /**
-   * Detect the current page/section name.
-   *
-   * @param {string} portalType
-   * @returns {string}
-   */
-  function detectCurrentPage(portalType) {
-    if (portalType === OriginFillPortals.WORKDAY) {
-      return OriginFillDetector.getWorkdayStep().pageName;
+  /** The page's main heading, else the last part of its address. */
+  function headingOf() {
+    for (const heading of document.querySelectorAll('h1, h2, h3')) {
+      const text = heading.textContent.trim();
+      if (text && text.length < 100 && OriginFillDetector.isVisible(heading)) return text;
     }
-
-    // Generic: use heading text or URL
-    const headings = document.querySelectorAll('h1, h2, h3');
-    for (const h of headings) {
-      if (OriginFillDetector.isVisible(h)) {
-        const text = h.textContent.trim();
-        if (text.length > 0 && text.length < 100) {
-          return text;
-        }
-      }
-    }
-
-    // Use URL path as fallback
-    const path = window.location.pathname;
-    const lastSegment = path.split('/').filter(Boolean).pop() || '';
+    const lastSegment = window.location.pathname.split('/').filter(Boolean).pop() || '';
     return lastSegment.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) || 'Application Form';
   }
 
-  /**
-   * Get the current page number (for Workday step indicators).
-   * @param {string} portalType
-   * @returns {number}
-   */
-  function getPageNumber(portalType) {
-    return portalType === OriginFillPortals.WORKDAY ? OriginFillDetector.getWorkdayStep().pageNumber : 1;
-  }
-
-  /**
-   * Get the total number of pages.
-   * @param {string} portalType
-   * @returns {number}
-   */
-  function getTotalPages(portalType) {
-    return portalType === OriginFillPortals.WORKDAY ? OriginFillDetector.getWorkdayStep().totalPages : 1;
-  }
-
-  /**
-   * Count visible form fields on the page.
-   * @returns {number}
-   */
+  /** Count visible form fields on the page. */
   function countFormFields() {
-    const fields = OriginFillDom.deepQueryAll(document,
+    return OriginFillDom.deepQueryAll(document,
       'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, button[aria-haspopup="listbox"], ' +
       '[role="radiogroup"], [role="combobox"], [data-automation-id="file-upload-drop-zone"]'
-    );
-
-    let count = 0;
-    fields.forEach(f => {
-      if (!f.closest('[data-originfill-ui]') && OriginFillDetector.isVisible(f)) count++;
-    });
-    return count;
+    ).filter(field => !field.closest('[data-originfill-ui]') && OriginFillDetector.isVisible(field)).length;
   }
 
-  /**
-   * The last page info (for popup state queries).
-   * @returns {Object|null}
-   */
+  /** The page as last seen, or as it is now when nothing is being watched. */
   function getLastPageInfo() {
-    return _lastPageInfo || getPageInfo(_options.portalType);
-  }
-
-  /**
-   * Check if the observer is currently active.
-   * @returns {boolean}
-   */
-  function isActive() {
-    return _active;
+    return _pageInfo || getPageInfo(_portalType);
   }
 
   // ─── Utility ───────────────────────────────────────────────────
 
-  /**
-   * Send message to popup/background.
-   * @param {string} type
-   * @param {Object} data
-   */
   function sendMessage(type, data) {
     try {
       chrome.runtime.sendMessage({ type, data }).catch(() => {});
@@ -289,17 +156,7 @@ var OriginFillObserver = (() => {
   return Object.freeze({
     start,
     stop,
-    isActive,
-    detectCurrentPage,
-    getPageNumber,
-    getTotalPages,
     getPageInfo,
-    getLastPageInfo,
-    countFormFields,
-
-    // Dynamic update methods
-    updateProfile,
-    updatePortalType,
-    setAutoFillOnChange
+    getLastPageInfo
   });
 })();

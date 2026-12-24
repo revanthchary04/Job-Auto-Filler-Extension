@@ -239,6 +239,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
   box-shadow: var(--of-glass-edge), 0 4px 14px rgba(31, 41, 90, 0.08);
 }
 
+/* Edits in this section aren't saved yet */
+.settings__nav-item--edited::after {
+  content: '●' / 'unsaved changes';
+  margin-left: auto;
+  font-size: 9px;
+  color: var(--of-warning);
+}
+
 .settings__nav-icon { font-size: 16px; line-height: 1; width: 20px; text-align: center; }
 
 .settings__nav-divider {
@@ -459,7 +467,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   border-top: 1px solid var(--of-hairline);
 }
 
-.settings__save-status { font-size: 13px; color: var(--of-success); font-weight: 500; }
+.settings__save-status { font-size: 13px; color: var(--of-warning); font-weight: 500; }
 
 /* ─── Switches (iOS) ──────────────────────────────────────────── */
 
@@ -584,7 +592,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: var(--of-glass-sheen), color-mix(in srgb, #FF9F0A 14%, var(--of-glass));
 }
 
-.settings__update .settings__btn { margin-top: 10px; }
+.settings__update .settings__btn { margin: 10px 6px 0 0; }
 
 /* ─── Profiles ────────────────────────────────────────────────── */
 
@@ -807,7 +815,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .settings__segment input:focus-visible + span { outline: 3px solid color-mix(in srgb, var(--of-primary) 45%, transparent); outline-offset: 1px; }
 
 .settings__answers { display: flex; flex-direction: column; gap: 8px; }
-.settings__answer-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; }
+.settings__answer-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: start; }
+.settings__answer-row .settings__textarea { min-height: 42px; max-height: 200px; field-sizing: content; }
 .settings__answers-empty { font-size: 13px; color: var(--of-text-tertiary); }
 
 /* ─── Privacy & data ──────────────────────────────────────────── */

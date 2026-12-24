@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Bharat Software — Apply (mock of awkward forms)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    .row { margin: 10px 0; }
+    label { display: block; }
+    .off-screen { position: absolute; left: -9999px; }
+    .see-through { opacity: 0; }
+    .tiny { width: 1px; height: 1px; overflow: hidden; padding: 0; border: 0; }
+    .collapsed { height: 0; overflow: hidden; }
+    .styled input { display: none; }
+    .styled label { display: inline-block; padding: 4px 10px; border: 1px solid #999; border-radius: 12px; }
+    .styled input:checked + label { background: #cde; }
+  </style>
+</head>
+<body>
+  <!-- The site's own controls -->
+  <header>
+    <nav>
+      <label for="siteCountry">Country</label>
+      <select id="siteCountry"><option value="us">United States</option><option value="in">India</option></select>
+      <label for="alerts">Email</label><input type="email" id="alerts" name="email">
+    </nav>
+    <form role="search" action="/search"><label for="where">City</label><input type="text" id="where" name="city"><button>Search</button></form>
+  </header>
+  <form id="jobs" action="/jobs/search"><label for="filterCity">City</label><input id="filterCity" type="text" name="location"><button type="submit">Find jobs</button></form>
+  <div id="cookie-notice"><label><input type="checkbox" id="cookies" checked> I agree to the privacy policy</label></div>
+
+  <form id="application" action="/submitted" method="get">
+    <h2>Application</h2>
+
+    <!-- Uploads -->
+    <div class="row"><label for="marks10">10th marks memo</label><input type="file" id="marks10" name="file1" accept=".pdf,.doc"></div>
+    <div class="row"><label for="cvFile">Upload your CV *</label><input type="file" id="cvFile" name="file2" accept=".pdf,.doc"></div>
+    <div class="row"><label for="pan">PAN card copy *</label><input type="file" id="pan" name="file3" accept=".pdf" required></div>
+    <div class="row"><label for="cover">Cover letter</label><input type="file" id="cover" name="file4" accept=".pdf,.doc"></div>
+
+    <!-- Names and numbers as printed on documents -->
+    <div class="row"><label for="fname">First Name (as on passport) *</label><input type="text" id="fname" required></div>
+    <div class="row"><label for="fullName">Full name as per Aadhaar</label><input type="text" id="fullName"></div>
+    <div class="row"><label for="aadhaar">Aadhaar number</label><input type="tel" id="aadhaar" name="phone_1"></div>
+    <div class="row"><label for="mobile">Mobile number (10 digits) *</label><input type="tel" id="mobile" maxlength="10" pattern="[0-9]{10}" required></div>
+    <div class="row"><label for="fatherMobile">Father's mobile</label><input type="tel" id="fatherMobile" name="mobile"></div>
+    <div class="row"><label for="mail">E-mail *</label><input type="email" id="mail" required></div>
+    <div class="row"><label for="refMail">Reference e-mail</label><input type="email" id="refMail" name="email2"></div>
+    <div class="row"><label for="emergency">Emergency contact number</label><input type="tel" id="emergency" name="phone"></div>
+    <div class="row"><label for="place">Address</label>
+      <input type="text" id="place" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="places" autocomplete="street-address" placeholder="Start typing your address">
+      <ul id="places" role="listbox" hidden></ul></div>
+    <div class="row"><label for="pin">Pincode</label><input type="tel" id="pin" maxlength="6"></div>
+    <div class="row"><label for="companySite">Company website</label><input type="url" id="companySite" name="website"></div>
+
+    <!-- Dates -->
+    <div class="row"><label for="dob">Date of birth</label><input type="date" id="dob"></div>
+    <div class="row"><label for="dobText">Date of Birth (as per SSC certificate)</label><input type="text" id="dobText" placeholder="DD-MM-YYYY"></div>
+    <div class="row"><span>Date of birth</span>
+      <div><select id="dobDay" aria-label="Day"></select><select id="dobMonth" aria-label="Month"></select><select id="dobYear" aria-label="Year"></select></div>
+    </div>
+    <div class="row"><label for="joining">Earliest joining date</label><input type="date" id="joining"></div>
+
+    <!-- Numbers -->
+    <div class="row"><label for="ctc">Current CTC (in lakhs) *</label><input type="number" step="0.01" id="ctc" required></div>
+    <div class="row"><label for="ectc">Expected CTC (INR per annum)</label><input type="text" id="ectc" inputmode="numeric"></div>
+    <div class="row"><label for="ectcText">Expected CTC</label><input type="text" id="ectcText"></div>
+    <div class="row"><label for="notice">Notice period (in days)</label><input type="number" id="notice"></div>
+    <div class="row"><label for="noticeText">Notice period (in months)</label><input type="text" id="noticeText"></div>
+    <div class="row"><label for="cgpa">CGPA</label><input type="number" step="0.01" id="cgpa"></div>
+    <div class="row"><span>₹</span> <label for="digitsOnly">Expected salary (digits only)</label><input type="text" id="digitsOnly"></div>
+
+    <!-- Education, two entries in one block -->
+    <h3>Education</h3>
+    <div class="row"><label for="s1">College name</label><input type="text" id="s1"></div>
+    <div class="row"><label for="d1">Degree</label><select id="d1"><option value="">Select</option><option>B.Tech</option><option>M.Tech</option><option>MBA</option></select></div>
+    <div class="row"><span>From</span> <div><select id="s1fm" aria-label="Month"></select><select id="s1fy" aria-label="Year"></select></div></div>
+    <div class="row"><span>To</span> <div><select id="s1tm" aria-label="Month"></select><select id="s1ty" aria-label="Year"></select></div></div>
+    <div class="row"><label for="s2">College name</label><input type="text" id="s2"></div>
+    <div class="row"><label for="d2">Degree</label><select id="d2"><option value="">Select</option><option>B.Tech</option><option>M.Tech</option><option>MBA</option></select></div>
+    <div class="row"><span>From</span> <div><select id="s2fm" aria-label="Month"></select><select id="s2fy" aria-label="Year"></select></div></div>
+    <div class="row"><span>To</span> <div><select id="s2tm" aria-label="Month"></select><select id="s2ty" aria-label="Year"></select></div></div>
+    <div class="row"><label for="otherQual">Other qualifications</label><input type="text" id="otherQual"></div>
+
+    <h3>Work experience</h3>
+    <div class="row"><label for="jobFrom">Start date</label><input type="text" id="jobFrom" placeholder="MM/YYYY"></div>
+    <div class="row"><label for="jobMonth">Start month</label><input type="text" id="jobMonth" placeholder="MM" maxlength="2"></div>
+
+    <!-- Questions -->
+    <h3>Questions</h3>
+    <div class="row" id="shiftRow"><p>Are you willing to work in rotational shifts?</p><div><button>Yes</button><button>No</button><input type="checkbox" tabindex="-1" style="position:absolute;opacity:0" name="shift"></div></div>
+    <fieldset id="many"><legend>Your details</legend>
+      <div><p>Are you willing to relocate?</p><label><input type="radio" name="relocate" value="y"> Yes</label><label><input type="radio" name="relocate" value="n"> No</label></div>
+      <div><p>Do you have a valid passport?</p><label><input type="radio" name="passport" value="y"> Yes</label><label><input type="radio" name="passport" value="n"> No</label></div>
+    </fieldset>
+    <div class="row styled"><p>Gender</p><p>This information is only used for statistics and has no effect on your application.</p>
+      <input type="radio" name="gender" id="gm" value="m"><label for="gm">Male</label>
+      <input type="radio" name="gender" id="gf" value="f"><label for="gf">Female</label>
+    </div>
+    <div class="row" id="disabilityRow"><p>Please check one of the boxes below:</p>
+      <div><input type="checkbox" id="dy" name="dis_yes"><label for="dy" style="display:inline">Yes, I have a disability, or have had one in the past</label></div>
+      <div><input type="checkbox" id="dn" name="dis_no"><label for="dn" style="display:inline">No, I do not have a disability and have not had one in the past</label></div>
+      <div><input type="checkbox" id="dx" name="dis_na"><label for="dx" style="display:inline">I do not want to answer</label></div>
+    </div>
+    <div class="row"><label for="ugCollege">UG college</label><input type="text" id="ugCollege"></div>
+    <div class="row"><label for="ugMarks">UG percentage</label><input type="text" id="ugMarks"></div>
+    <div class="row"><label for="previousJob">Previous employer</label><input type="text" id="previousJob"></div>
+    <div class="row"><label for="tools">What tools do you use in your current role?</label><input type="text" id="tools" name="current_role"></div>
+    <div class="row"><label for="foundOn">Which website did you see this job on?</label><input type="text" id="foundOn" name="website"></div>
+    <div class="row"><label for="certs">Certifications</label><input type="text" id="certs"></div>
+    <div class="row"><label for="graduated">When did you graduate?</label><select id="graduated"><option value="">Select</option><option>December 2021</option><option>May 2022</option><option>December 2022</option></select></div>
+    <div class="row"><label for="abroad">Which U.S. State do you live in?</label><select id="abroad"><option value="">Select</option><option>California</option><option>Texas</option></select></div>
+    <fieldset><legend>Which of these do you know?</legend>
+      <label><input type="checkbox" name="skill" value="java"> Java</label>
+      <label><input type="checkbox" name="skill" value="python"> Python</label>
+      <label><input type="checkbox" name="skill" value="sql"> SQL</label>
+    </fieldset>
+    <div class="row"><label for="skillList">Skills</label><select id="skillList" multiple><option>Java</option><option>JavaScript</option><option>Python</option><option>SQL</option></select></div>
+    <div class="row"><label for="langs">Languages known</label><select id="langs" multiple><option>English</option><option>Hindi</option><option>Tamil</option></select></div>
+
+    <div class="row"><label><input type="checkbox" id="sameAddress" checked> Permanent address same as current address</label></div>
+    <div class="row"><label><input type="checkbox" id="byMail" checked> Contact me by email</label></div>
+    <fieldset><legend>Declarations</legend>
+      <label><input type="checkbox" id="true1" name="d1"> I certify that the information provided is true and complete</label>
+      <label><input type="checkbox" id="true2" name="d2"> I agree to the terms and conditions</label>
+      <label><input type="checkbox" id="sms" name="d3"> I agree to receive marketing messages by SMS</label>
+    </fieldset>
+
+    <!-- For robots, and for nobody -->
+    <div class="off-screen"><label for="t1">Phone</label><input type="text" id="t1" name="phone_number"></div>
+    <div class="see-through"><label for="t2">Address</label><input type="text" id="t2" name="address"></div>
+    <div class="tiny"><label for="t3">Last name</label><input type="text" id="t3" name="last_name"></div>
+    <div class="collapsed"><label for="t4">City</label><input type="text" id="t4" name="city"></div>
+    <div class="row"><label for="t5">Leave this field blank</label><input type="text" id="t5" name="email_confirm"></div>
+    <div style="display:none"><label for="t6">Email</label><input type="text" id="t6" name="email"></div>
+
+    <button type="submit">Submit application</button>
+  </form>
+  <footer><form><label for="news">Email</label><input type="email" id="news"><button>Subscribe</button></form></footer>
+
+  <script>
+    const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    const fill = (id, first, items) => { document.getElementById(id).innerHTML = `<option value="">${first}</option>` + items.map((t, i) => `<option value="${i}">${t}</option>`).join(''); };
+    const years = Array.from({ length: 60 }, (_, i) => String(2026 - i));
+    fill('dobDay', 'Day', Array.from({ length: 31 }, (_, i) => String(i + 1)));
+    ['dobMonth', 's1fm', 's1tm', 's2fm', 's2tm'].forEach(id => fill(id, 'Month', MONTHS));
+    ['dobYear', 's1fy', 's1ty', 's2fy', 's2ty'].forEach(id => fill(id, 'Year', years));
+
+    window.__picked = {};
+    window.__submits = 0;
+    document.querySelectorAll('form').forEach(f => f.addEventListener('submit', (e) => { e.preventDefault(); window.__submits++; }));
+    document.querySelectorAll('#shiftRow button').forEach(b => b.addEventListener('click', () => {
+      document.querySelectorAll('#shiftRow button').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+      window.__picked.shift = b.textContent;
+      document.querySelector('[name=shift]').checked = b.textContent === 'Yes';
+    }));
+    // A box that throws away everything but digits as you type
+    document.getElementById('digitsOnly').addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, ''); });
+    // Suggests addresses while you type; what isn't picked is thrown away
+    const place = document.getElementById('place');
+    const places = document.getElementById('places');
+    let picked = '';
+    place.addEventListener('input', () => setTimeout(() => {
+      const typed = place.value.toLowerCase();
+      const all = ['Bengaluru, Karnataka', 'Pune, Maharashtra', ...(/hyd/.test(typed) ? ['Hyderabad, Telangana'] : [])].map(city => `12 MG Road, ${city}, India`);
+      places.innerHTML = /12 mg/.test(typed) ? all.map(t => `<li role="option">${t}</li>`).join('') : '';
+      places.hidden = !places.innerHTML;
+      place.setAttribute('aria-expanded', String(!places.hidden));
+    }, 250));
+    places.addEventListener('mousedown', (e) => e.preventDefault());
+    places.addEventListener('click', (e) => { picked = place.value = e.target.textContent; places.hidden = true; });
+    place.addEventListener('blur', () => { place.value = picked; places.hidden = true; });
+    document.getElementById('siteCountry').addEventListener('change', () => { window.__picked.reloaded = true; });
+  </script>
+</body>
+</html>

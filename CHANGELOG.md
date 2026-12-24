@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.6.0
+
+This version is about not giving wrong answers. OriginFill now works out what a question asks before it answers, and leaves the ones it isn't sure about to you. The examples under "Fixed" are mistakes 1.5.0 really made.
+
+### Fixed: wrong answers
+- **Questions put the other way round.** "Have you ever failed a background check?", "Are you unable to work shifts?" and "Are you unwilling to relocate?" got the "Yes" meant for the plain question.
+- **Work permits in another country.** "Are you authorized to work in the United States?" got your answer for India. You can now answer for each country you apply in (Settings → Common questions → *Work eligibility*).
+- **Questions that only mention something.** "Which company do you admire?" got your employer, "What skills do you look for in a manager?" your skill list, and "What disability services have you provided?" your answer about yourself. These are left to you now. "Which website did you see this job on?" got your own website; it now gets your answer to "How did you hear about us?".
+- **Somebody else's details.** Your phone number went into "Father's mobile" and "Emergency contact", your e-mail address into a reference's, and your own answer into "Is your spouse willing to relocate?".
+- **Boxes meant for something else.** Your phone number was typed into Aadhaar and PIN code boxes, your résumé was uploaded as a marksheet and as a cover letter, and boxes hidden to catch robots were filled in. Country switches, job alerts and search boxes of the site itself are left alone too, and boxes the form had already ticked stay ticked.
+- **The right job and school.** "Previous employer" got your current one, and "UG college" the college of your latest degree. A job that has ended isn't passed off as your current one without a warning.
+- **The right city.** Austin, Texas could become Austin in Canada when a list searches as you type. City lists and address suggestions are now matched with your state and country.
+- **Dates.** A date of birth like 05/08/2000 was read month first in India. Lists such as "May 2026 / December 2026", "2025 or earlier" and "Class of 2026" are understood, and when your profile has only the year, OriginFill doesn't guess the month.
+- **Units.** Notice period, pay and grades are written the way the box asks for: "Notice period (in days)" gets `30`, "CTC in lakhs" `12.5`, and a CGPA of `8.6/10` is no longer typed as `10`. An hourly rate isn't filled with your yearly pay, nor a percentage box with your CGPA.
+- **Reported as filled, but empty.** Some lists on Greenhouse forms were counted as filled although nothing was picked. Every pick is now checked afterwards.
+
+### Fills more
+- **Lists that open as you type** (react-select on Greenhouse, Lever's location search): opened, searched and picked like a person would.
+- **Forms inside a frame** on a company's own page: the ⚡ button stays on screen while you scroll.
+- **Labels in any order.** "Phone (Work)" is understood as a work phone and left alone, "CTC (Expected)" and "Percentage (12th)" are answered, and "Company (previous)" gets the right job.
+- **Hybrid and office questions**, also when the question only points back: "This role is hybrid, two days a week in the office. Are you able to commit to that?"
+- One "Address" box gets the whole address; "Current address (Country)" gets just that part.
+- Percentage boxes ("Graduation percentage") when your profile has a percentage; "Top 5 skills" gets five of them.
+- **Languages spoken** and **Certifications** from Settings → Skills & Extras are now used. They were saved before, but never filled in.
+- New common questions: may we contact your current employer, and your previous ones.
+- Many more wordings, collected from about 100 real application forms.
+
+### Automatic filling and recovery
+- **Auto-fill each new page** only fills empty boxes, stops when you start typing, waits until you look at the page, and leaves sign-in pages, job searches and address books alone. Before, it could replace what was already in a box.
+- **Session recovery** is new inside: it keeps an encrypted copy for each application instead of a single unencrypted one. It never keeps passwords, card numbers, one-time codes or ID numbers (Aadhaar, PAN, SSN, passport). Copies are deleted once the application is sent, or after a day.
+- After an update, a page that was already open says "OriginFill was updated" and asks you to reload it.
+- A page can't press OriginFill's buttons, read its panel or hide it.
+
+### Settings
+- Warns before unsaved changes are lost, and never overwrites answers you gave on a job page in the meantime.
+- Middle name, preferred name and title; profiles can be renamed.
+- Import checks the file first; a backup without any profiles in it used to wipe yours. If saved profiles can't be opened, Settings says so and offers to import a backup, instead of quietly starting over.
+
+### Tested
+- 1,329 unit tests, and 361 checks in a real browser, where the real extension fills copies of application forms.
+- About 100 real application forms on Greenhouse, Lever, Ashby, Workable, Teamtailor, Pinpoint, Recruitee, Personio and Breezy HR were read without typing or sending anything. Which platforms haven't been tested on a real form is now listed in the README.
+
 ## 1.5.0
 
 ### Runs on every job platform

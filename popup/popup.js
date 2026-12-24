@@ -1,7 +1,7 @@
 /**
  * OriginFill — Popup Logic
- * Talks to the content script in the active tab (injecting it when needed), shows what it found,
- * starts fills and restores, and displays progress and reports.
+ * Finds the application in the active tab (it can be in a frame), shows what OriginFill sees
+ * there, starts fills and restores, and displays progress and reports.
  *
  * @license AGPL-3.0
  * @author CharyWorld
@@ -92,11 +92,14 @@
   // ─── State ─────────────────────────────────────────────────────
 
   let activeTab = null;
+  let frameId = 0;          // The frame of the tab with the application in it
   let tabState = null;
   let currentReport = null;
   let profiles = [];
+  let unreadable = false;   // There are saved profiles, but they can't be opened
   let settings = {};
   let messageAction = null;
+  let lastHeard = 0;        // When the page last said how the fill is going
 
   // ─── Initialize ────────────────────────────────────────────────
 
@@ -110,12 +113,11 @@
       [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
       if (!activeProfileHasData()) {
-        showState('welcome');
-        updateBadge('none', '👋', 'Profile setup needed');
+        showSetup();
         return;
       }
 
-      await refreshTabState({ inject: isPortalUrl(activeTab?.url) });
+      await refreshTabState();
     } catch (err) {
       console.error('[OriginFill Popup] Init error:', err);
       showMessage('❌', 'Something went wrong', 'OriginFill could not load. Try reopening the popup.');
@@ -137,47 +139,29 @@
     } catch (e) { /* Store installs always match */ }
   }
 
-  /**
-   * Ask the content script what's on the page; inject it first when allowed.
-   * @param {{ inject?: boolean }} [options]
-   */
-  async function refreshTabState({ inject = false } = {}) {
-    if (!activeTab) {
-      showNoForm();
-      return;
-    }
-
-    if (isRestrictedUrl(activeTab.url)) {
+  /** Find the application in the tab and show what OriginFill sees there. */
+  async function refreshTabState() {
+    if (!activeTab || isRestrictedUrl(activeTab.url)) {
       showNoForm('OriginFill can\'t run on this page.', 'Browser pages and the Chrome Web Store don\'t allow extensions. Open a job application to get started.', false);
       return;
     }
 
-    let state = await sendToTab({ type: OriginFillMessages.GET_STATE });
-    if (!state && inject) {
-      const injected = await chrome.runtime.sendMessage({ type: OriginFillMessages.INJECT_RUNTIME, data: { tabId: activeTab.id } });
-      if (injected && injected.ok) {
-        state = await sendToTab({ type: OriginFillMessages.GET_STATE });
-      } else if (isPortalUrl(activeTab.url)) {
-        showMessage('🔄', 'Reload this page', injected?.error || 'OriginFill needs the page to be reloaded once after installing or updating.', {
-          label: 'Reload page',
-          run: () => { chrome.tabs.reload(activeTab.id); window.close(); }
-        });
-        return;
-      }
+    const found = await findForm();
+    const state = found.ok ? await sendToTab({ type: OriginFillMessages.GET_STATE }) : null;
+    if (!state) {
+      showUnreachable(found.error);
+      return;
     }
 
     tabState = state;
 
-    if (state && state.filling) {
+    if (state.filling) {
       showFilling('Filling form...');
-      return;
-    }
-
-    if (state && state.portalType && state.portalType !== OriginFillPortals.NONE) {
+    } else if (state.portalType && state.portalType !== OriginFillPortals.NONE) {
       showDetectedState(state);
       const report = state.lastFillReport ||
-        await chrome.runtime.sendMessage({ type: 'GET_LAST_REPORT', data: { tabId: activeTab.id } }).catch(() => null);
-      if (report && report.url === activeTab.url) showFillSummary(report);
+        await chrome.runtime.sendMessage({ type: OriginFillMessages.GET_LAST_REPORT, data: { tabId: activeTab.id } }).catch(() => null);
+      if (report && report.url === state.url) showFillSummary(report);
     } else {
       showNoForm();
     }
@@ -230,31 +214,58 @@
     showState('message');
   }
 
+  /** There are no details to fill in: none added yet, or none that can be opened. */
+  function showSetup() {
+    if (unreadable) {
+      updateBadge('warning', '🔒', 'Profiles can\'t be opened');
+      showMessage('🔒', 'Your saved profiles can\'t be opened', 'Settings shows what happened and what you can do.', {
+        label: 'Open Settings',
+        run: () => openSettings('profiles')
+      });
+      return;
+    }
+    updateBadge('none', '👋', 'Profile setup needed');
+    showState('welcome');
+  }
+
+  function showUnreachable(error) {
+    showMessage('🔄', 'Reload this page', error || 'OriginFill needs the page to be reloaded once after installing or updating.', {
+      label: 'Reload page',
+      run: () => { chrome.tabs.reload(activeTab.id); window.close(); }
+    });
+  }
+
   // ─── Tab Messaging ─────────────────────────────────────────────
 
   /**
-   * Send a message to the active tab's content script.
+   * Find the frame that holds the application, starting OriginFill in the tab where it isn't
+   * running yet.
+   * @returns {Promise<{ ok: boolean, error?: string }>}
+   */
+  async function findForm() {
+    const found = await chrome.runtime.sendMessage({ type: OriginFillMessages.FIND_FORM, data: { tabId: activeTab.id } }).catch(() => null);
+    if (found && found.ok) frameId = found.frameId;
+    return found || { ok: false };
+  }
+
+  /**
+   * Send a message to the frame with the application.
    * @returns {Promise<any|null>} null when nothing is listening
    */
   async function sendToTab(message) {
     if (!activeTab) return null;
     try {
-      return await chrome.tabs.sendMessage(activeTab.id, message);
+      return await chrome.tabs.sendMessage(activeTab.id, message, { frameId });
     } catch (e) {
       return null;
     }
   }
 
   function isRestrictedUrl(url) {
-    if (!url) return false;
-    return /^(chrome|chrome-extension|edge|about|devtools|view-source):/.test(url) ||
+    if (!url) return false; // Unknown: try
+    return !/^https?:/.test(url) ||
       url.startsWith('https://chromewebstore.google.com') ||
       url.startsWith('https://chrome.google.com/webstore');
-  }
-
-  function isPortalUrl(url) {
-    if (!url) return true; // Unknown — try
-    return /^https?:/.test(url);
   }
 
   // ─── Detected State ────────────────────────────────────────────
@@ -308,52 +319,35 @@
    */
   async function sendFillCommand(section) {
     if (!activeProfileHasData()) {
-      showState('welcome');
+      showSetup();
       return;
     }
 
     showFilling('Filling form...');
 
-    let response = await sendToTab({
+    const found = await findForm();
+    if (!found.ok) {
+      showUnreachable(found.error);
+      return;
+    }
+    const response = await sendToTab({
       type: section === 'all' ? OriginFillMessages.FILL_ALL : OriginFillMessages.FILL_SECTION,
       data: { section }
     });
 
-    if (!response) {
-      // Not injected yet (e.g. "Fill anyway" on an unknown site)
-      const injected = await chrome.runtime.sendMessage({ type: OriginFillMessages.INJECT_RUNTIME, data: { tabId: activeTab.id } });
-      if (injected && injected.ok) {
-        response = await sendToTab({ type: OriginFillMessages.FILL_ALL, data: { section } });
-      } else {
-        showMessage('🔄', 'Couldn\'t reach the page', injected?.error || 'Reload the page and try again.', {
-          label: 'Reload page',
-          run: () => { chrome.tabs.reload(activeTab.id); window.close(); }
-        });
-        return;
-      }
-    }
-
-    if (!response || !response.started) {
-      const reason = response?.reason;
-      if (reason === 'no_profile') {
-        showState('welcome');
-      } else if (reason === 'busy') {
-        showFilling('Already filling...');
-      } else {
-        showMessage('⚠️', 'Couldn\'t start', response?.error || 'OriginFill could not start filling this page.');
-      }
-    }
+    if (!response) showUnreachable();
+    else if (response.reason === 'busy') showFilling('Already filling...');
+    else if (response.reason === 'no_profile' || response.reason === 'unreadable') showSetup();
+    else if (!response.started) showMessage('⚠️', 'Couldn\'t start', response.error || 'OriginFill could not start filling this page.');
   }
 
   async function sendRestoreCommand() {
     showFilling('Restoring saved answers...');
-    const response = await sendToTab({ type: OriginFillMessages.SESSION_RESTORE });
-    if (!response) {
-      showMessage('🔄', 'Couldn\'t reach the page', 'Reload the application page and open OriginFill again.');
-    }
+    if (!await sendToTab({ type: OriginFillMessages.SESSION_RESTORE })) showUnreachable();
   }
 
   function showFilling(title) {
+    lastHeard = Date.now();
     els.fillingTitle.textContent = title;
     setProgress(0);
     els.fillingField.textContent = 'Preparing...';
@@ -368,11 +362,20 @@
 
   // ─── Fill Progress & Complete ──────────────────────────────────
 
+  /** The page can move on in the middle of a fill, and then never says it's done. */
+  async function checkStillFilling() {
+    if (els.stateFilling.hidden || Date.now() - lastHeard < 4000) return;
+    lastHeard = Date.now();
+    const state = await sendToTab({ type: OriginFillMessages.GET_STATE });
+    if (!els.stateFilling.hidden && !(state && state.filling)) refreshTabState();
+  }
+
   /**
    * Update fill progress in the UI.
    * @param {Object} data - { current, total, fieldName, phase }
    */
   function updateFillProgress(data) {
+    lastHeard = Date.now();
     if (els.stateFilling.hidden) showFilling(data.phase === 'restore' ? 'Restoring saved answers...' : 'Filling form...');
     if (data.phase === 'started') return;
 
@@ -384,12 +387,13 @@
   /**
    * Show fill complete state.
    * @param {Object} report
+   * @param {{ restored?: boolean }} [options] - The person's own answers were put back
    */
-  function showFillComplete(report) {
+  function showFillComplete(report, { restored = false } = {}) {
     currentReport = report;
 
-    if (report.status === 'no_profile') {
-      showState('welcome');
+    if (report.status === 'no_profile' || report.status === 'unreadable') {
+      showSetup();
       return;
     }
 
@@ -405,7 +409,8 @@
 
     const filled = (report.successCount || 0) + (report.attentionCount || 0);
     els.completeIcon.textContent = report.failedCount > 0 ? '⚠️' : '✅';
-    els.completeTitle.textContent = filled > 0 ? `Filled ${filled} field${filled === 1 ? '' : 's'}` : 'Nothing was filled';
+    els.completeTitle.textContent = filled === 0 ? `Nothing was ${restored ? 'restored' : 'filled'}`
+      : restored ? `Restored ${filled} answer${filled === 1 ? '' : 's'}` : `Filled ${filled} field${filled === 1 ? '' : 's'}`;
     els.statSuccess.textContent = report.successCount || 0;
     els.statAttention.textContent = report.attentionCount || 0;
     els.statFailed.textContent = report.failedCount || 0;
@@ -499,13 +504,14 @@
    * Load profiles and settings from storage.
    */
   async function loadProfilesAndSettings() {
+    settings = await OriginFillStore.getSettings();
+    unreadable = false;
     try {
-      settings = await OriginFillStore.getSettings();
       profiles = await OriginFillStore.getProfiles();
     } catch (err) {
-      console.error('[OriginFill Popup] Failed to load data:', err);
+      console.warn('[OriginFill Popup] Profiles not loaded:', err.message);
       profiles = [];
-      settings = { ...OriginFillDefaultSettings };
+      unreadable = err.code === 'unreadable';
     }
     populateProfileSelector();
   }
@@ -601,8 +607,8 @@
     if (!newId) return;
     await OriginFillStore.setActiveProfile(newId);
     settings.activeProfileId = newId;
-    if (!activeProfileHasData()) showState('welcome');
-    else if (tabState && tabState.portalType !== OriginFillPortals.NONE) showDetectedState(tabState);
+    if (!activeProfileHasData()) showSetup();
+    else refreshTabState();
   });
 
   // Real-time synchronization when settings or profiles change in settings page
@@ -633,8 +639,8 @@
 
   // Dismiss recovery
   els.dismissRecoveryBtn.addEventListener('click', async () => {
-    await chrome.storage.local.remove(OriginFillStorageKeys.SESSION_RECOVERY);
     els.recoveryBanner.hidden = true;
+    await sendToTab({ type: OriginFillMessages.DISMISS_RESTORE });
   });
 
   // View report buttons
@@ -654,9 +660,14 @@
   // ─── Message Listener ─────────────────────────────────────────
 
   chrome.runtime.onMessage.addListener((message, sender) => {
-    // Only listen to the tab this popup belongs to
+    // Only listen to the tab this popup belongs to, and to the frame with the application
     if (!sender.tab || !activeTab || sender.tab.id !== activeTab.id) return;
     const { type, data } = message;
+    if (type === OriginFillMessages.PAGE_CHANGED) {
+      if (!els.stateDetected.hidden || !els.stateNoForm.hidden) refreshTabState();
+      return;
+    }
+    if ((sender.frameId || 0) !== frameId) return;
 
     switch (type) {
       case OriginFillMessages.FILL_PROGRESS:
@@ -665,18 +676,16 @@
 
       case OriginFillMessages.FILL_COMPLETE:
       case OriginFillMessages.FILL_ERROR:
-      case OriginFillMessages.SESSION_RESTORED:
         showFillComplete(data);
         break;
 
-      case OriginFillMessages.PAGE_CHANGED:
-        if (data.pageName && tabState && els.stateFilling.hidden && els.stateComplete.hidden) {
-          tabState = { ...tabState, ...data };
-          showDetectedState(tabState);
-        }
+      case OriginFillMessages.SESSION_RESTORED:
+        showFillComplete(data, { restored: true });
         break;
     }
   });
+
+  setInterval(checkStillFilling, 1000);
 
   // ─── Utility Functions ─────────────────────────────────────────
 

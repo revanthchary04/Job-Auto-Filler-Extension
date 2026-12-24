@@ -101,11 +101,15 @@ var OriginFillFieldTypes = Object.freeze({
 
 // ─── Message Types (content ↔ popup ↔ background) ────────────────
 var OriginFillMessages = Object.freeze({
-  // Detection
-  GET_PORTAL_INFO: 'GET_PORTAL_INFO',
+  // Finding the form
   PORTAL_DETECTED: 'PORTAL_DETECTED',
-  DETECT_ON_DEMAND: 'DETECT_ON_DEMAND',
-  INJECT_RUNTIME: 'INJECT_RUNTIME',
+  INJECT_RUNTIME: 'INJECT_RUNTIME',     // "Use on every website" found an application form
+  FIND_FORM: 'FIND_FORM',               // Popup: which frame of the tab holds the application
+  GET_STATE: 'GET_STATE',
+  DESCRIBE_FIELDS: 'DESCRIBE_FIELDS',   // Dry run: what would be filled, touching nothing
+  PAGE_CHANGED: 'PAGE_CHANGED',
+  PING: 'PING',
+  PONG: 'PONG',
 
   // Filling
   FILL_ALL: 'FILL_ALL',
@@ -114,35 +118,25 @@ var OriginFillMessages = Object.freeze({
   FILL_COMPLETE: 'FILL_COMPLETE',
   FILL_ERROR: 'FILL_ERROR',
   CANCEL_FILL: 'CANCEL_FILL',
-
-  // Profiles (encrypted) and résumés (IndexedDB) stay in the extension; content scripts ask for them
-  GET_PROFILE: 'GET_PROFILE',
-  GET_RESUME: 'GET_RESUME',
-  SAVE_FAQ_ANSWER: 'SAVE_FAQ_ANSWER', // A common question answered in the page's report
-
-  // Session
-  SESSION_TIMEOUT: 'SESSION_TIMEOUT',
-  SESSION_SNAPSHOT_SAVED: 'SESSION_SNAPSHOT_SAVED',
-  SESSION_RESTORE: 'SESSION_RESTORE',
-  SESSION_RESTORED: 'SESSION_RESTORED',
-  SHOW_NOTIFICATION: 'SHOW_NOTIFICATION',
-
-  // Observer
-  PAGE_CHANGED: 'PAGE_CHANGED',
-
-  // Storage
-  PROFILE_UPDATED: 'PROFILE_UPDATED',
-  SETTINGS_UPDATED: 'SETTINGS_UPDATED',
-  OPEN_SETTINGS: 'OPEN_SETTINGS',
-
-  // Stats
+  GET_LAST_REPORT: 'GET_LAST_REPORT',
   STATS_UPDATED: 'STATS_UPDATED',
 
-  // Generic
-  PING: 'PING',
-  PONG: 'PONG',
-  GET_STATE: 'GET_STATE',
-  DESCRIBE_FIELDS: 'DESCRIBE_FIELDS' // Dry run: what would be filled, touching nothing
+  // Everything stored stays in the extension; pages ask the background for it
+  GET_PROFILE: 'GET_PROFILE',
+  GET_RESUME: 'GET_RESUME',
+  SAVE_FAQ_ANSWER: 'SAVE_FAQ_ANSWER',   // A common question answered in the page's report
+  DATA_CHANGED: 'DATA_CHANGED',         // The profile or settings were changed: ask again
+  OPEN_SETTINGS: 'OPEN_SETTINGS',
+
+  // Answers to restore
+  SAVE_ANSWERS: 'SAVE_ANSWERS',
+  FIND_ANSWERS: 'FIND_ANSWERS',
+  KEEP_ANSWERS: 'KEEP_ANSWERS',         // Keep only those not restored yet ({} forgets them)
+  APPLICATION_SENT: 'APPLICATION_SENT',
+  SESSION_TIMEOUT: 'SESSION_TIMEOUT',
+  SESSION_RESTORE: 'SESSION_RESTORE',
+  SESSION_RESTORED: 'SESSION_RESTORED',
+  DISMISS_RESTORE: 'DISMISS_RESTORE'
 });
 
 // ─── Fill Sections ───────────────────────────────────────────────
@@ -173,11 +167,12 @@ var OriginFillDefaultProfile = Object.freeze({
   colorTag: '#2563EB',
   schemaVersion: 4,
   personal: {
+    prefix: '',        // 'Mr', 'Ms', …
     firstName: '',
     middleName: '',
     lastName: '',
-    fullName: '',
-    prefix: '',
+    fullName: '',      // Only when it isn't simply the names above
+    preferredName: '',
     email: '',
     phone: '',
     phoneType: 'Mobile',
@@ -238,7 +233,6 @@ var OriginFillDefaultProfile = Object.freeze({
 // ─── Default Settings ────────────────────────────────────────────
 var OriginFillDefaultSettings = Object.freeze({
   activeProfileId: '',
-  autoDetect: true,
   autoFillOnDetect: false,
   showFloatingButton: true,  // In-page "Autofill" button on application pages
   runEverywhere: false,      // Also look for application forms on every other site (optional permission)
@@ -247,9 +241,7 @@ var OriginFillDefaultSettings = Object.freeze({
   recoveryEnabled: true,
   fillDelay: 150,            // ms between field fills
   theme: 'system',           // 'light' | 'dark' | 'system'
-  debugLogging: false,       // Verbose [OriginFill] console logs for troubleshooting
-  useEncryption: true,
-  usePassphrase: false       // Advanced: user-defined passphrase
+  debugLogging: false        // Verbose [OriginFill] console logs for troubleshooting
 });
 
 // ─── Default Stats ───────────────────────────────────────────────
@@ -268,27 +260,16 @@ var OriginFillTiming = Object.freeze({
   FILL_DELAY_DEFAULT: 150,       // ms between each field fill
   FILL_DELAY_MIN: 0,
   FILL_DELAY_MAX: 1000,
-  OBSERVER_DEBOUNCE: 300,        // ms debounce for MutationObserver
+  OBSERVER_DEBOUNCE: 300,        // ms without changes before the page is looked at again
+  OBSERVER_MAX_WAIT: 1500,       // ms after which it is looked at even if it keeps changing
   FIELD_RETRY_DELAY: 400,        // ms before retrying failed field
   FIELD_RETRY_MAX: 2,            // max attempts per field
   DROPDOWN_TIMEOUT: 2500,        // ms to wait for a dropdown list to open
   SEARCH_TIMEOUT: 5000,          // ms to wait for search results in prompt fields
   UPLOAD_TIMEOUT: 15000,         // ms to wait for a résumé upload to be confirmed
   SECTION_ADD_TIMEOUT: 4000,     // ms to wait for an added Work/Education entry to render
-  SESSION_PING_INTERVAL: 60000,  // 60s background ping
   VALIDATION_WAIT: 500,          // ms to wait for validation to clear
   POPUP_RENDER_TARGET: 100       // ms target for popup render
-});
-
-// ─── Fuzzy Match Thresholds ──────────────────────────────────────
-var OriginFillFuzzyConfig = Object.freeze({
-  MAX_DISTANCE_RATIO: 0.30,     // Max Levenshtein distance as % of string length
-  MIN_KEYWORD_MATCH_RATIO: 0.5, // Min keywords that must match
-  FALLBACK_OPTIONS: [
-    'other', 'not listed', 'not found', 'unlisted',
-    'other institution', 'not applicable', 'n/a',
-    'prefer not to say', 'not specified', 'please select'
-  ]
 });
 
 // ─── Confidence Thresholds (numeric) ─────────────────────────────
@@ -313,8 +294,6 @@ var OriginFillUI = Object.freeze({
   POPUP_MAX_HEIGHT: 480,
   MAX_RESUME_SIZE_MB: 5,
   MAX_RESUME_COUNT: 3,
-  MAX_BULLET_POINTS: 6,
-  BULLET_CHAR_LIMIT: 500,
   PROFILE_COLORS: [
     '#2563EB', '#7C3AED', '#059669', '#D97706',
     '#DC2626', '#0891B2', '#4F46E5', '#BE185D'

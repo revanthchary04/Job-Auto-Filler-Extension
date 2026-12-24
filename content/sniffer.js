@@ -12,48 +12,62 @@
 (() => {
   'use strict';
 
-  // Already running here (a known job platform, or an earlier check)
-  if (window.__originfillSniffer || window.__originfillBootToken) return;
+  if (window.__originfillSniffer) return;
   window.__originfillSniffer = true;
 
+  const CONTROLS = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea';
   const JOB_PAGE = /\b(apply|application|career|careers|job|jobs|recruit\w*|candidate|hiring|vacanc\w*|position|opening)\b/i;
-  const MAX_CHECKS = 20;
-  let checks = 0;
+  const MIN_WAIT = 800;    // ms between looks, growing on pages that never stop changing
+  const MAX_WAIT = 10000;
+  let wait = MIN_WAIT;
   let timer = null;
 
+  /** What a control is called: its names in the page's code, and the text next to it. */
+  function wordsFor(el) {
+    const labels = [
+      ...(el.labels || []),
+      ...(el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => id && document.getElementById(id))
+    ].filter(Boolean);
+    if (labels.length === 0) {
+      // Not linked: the text of the largest box around this control alone
+      let box = el;
+      for (let up = el.parentElement; up && up !== document.body && up.querySelectorAll(CONTROLS).length === 1; up = up.parentElement) box = up;
+      if (box !== el) labels.push(box);
+    }
+    return [el.name, el.id, el.getAttribute('autocomplete'), el.placeholder, el.getAttribute('aria-label'), ...labels.map(label => label.textContent.slice(0, 200))].join(' ');
+  }
+
   function looksLikeApplication() {
-    const controls = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'));
+    const controls = Array.from(document.querySelectorAll(CONTROLS));
     if (controls.length < 3) return false;
-    const words = controls.slice(0, 80).map(el =>
-      `${el.name || ''} ${el.id || ''} ${el.getAttribute('autocomplete') || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase()
-    ).join(' | ');
+    const words = controls.slice(0, 80).map(wordsFor).join(' | ').replace(/_/g, ' ').toLowerCase();
 
     let signals = 0;
-    if (controls.some(el => el.type === 'file') || /\b(resume|cv)\b/.test(words)) signals += 2;
+    if (controls.some(el => el.type === 'file') || /\b(resume|résumé|cv)\b/.test(words)) signals += 2;
     if (controls.some(el => el.type === 'email') || /e-?mail/.test(words)) signals++;
-    if (/\b(first|last|full|given|family|legal)[\s_-]*name\b|\bname\b/.test(words)) signals++;
+    if (/\b(first|last|full|given|family|legal)[\s-]*name\b|\bname\b/.test(words)) signals++;
     if (controls.some(el => el.type === 'tel') || /\b(phone|mobile)\b/.test(words)) signals++;
     if (JOB_PAGE.test(`${location.href} ${document.title}`)) signals++;
     return signals >= 3;
   }
 
-  function check() {
-    if (checks++ >= MAX_CHECKS) {
-      observer.disconnect();
-      return;
-    }
-    if (!looksLikeApplication()) return;
+  function look() {
+    timer = null;
+    wait = Math.min(wait * 1.5, MAX_WAIT);
+    const isRunning = !!window.__originfillSummary;
+    if (!isRunning && !looksLikeApplication()) return;
     observer.disconnect();
+    if (isRunning) return;
     try {
-      chrome.runtime.sendMessage({ type: 'INJECT_RUNTIME', data: { fromSniffer: true } }).catch(() => {});
+      chrome.runtime.sendMessage({ type: 'INJECT_RUNTIME' }).catch(() => {});
     } catch (e) { /* extension reloaded */ }
   }
 
-  // Single-page apps draw their form after load
+  // Single-page apps draw their form after load, or when "Apply" is clicked
   const observer = new MutationObserver(() => {
-    clearTimeout(timer);
-    timer = setTimeout(check, 800);
+    if (!timer) timer = setTimeout(look, wait);
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true });
-  check();
+  observer.observe(document, { childList: true, subtree: true });
+  document.addEventListener('click', () => { wait = MIN_WAIT; }, true);
+  look();
 })();

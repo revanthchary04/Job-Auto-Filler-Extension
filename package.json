@@ -1,6 +1,6 @@
 {
   "name": "originfill",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Chrome extension that fills Workday (and other) job applications from your saved profile.",
   "scripts": {
     "test": "jest",
@@ -26,6 +26,7 @@
   },
   "homepage": "https://github.com/revanthchary04/Job-Auto-Filler-Extension#readme",
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "jest": "^30.5.1",
     "jest-environment-jsdom": "^29.7.0",
     "jquery": "3.7.1",
@@ -33,6 +34,7 @@
     "playwright-core": "^1.57.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "react-select": "^5.10.2",
     "select2": "4.0.13"
   }
 }

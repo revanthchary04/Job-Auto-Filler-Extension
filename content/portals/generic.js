@@ -11,11 +11,66 @@
 var OriginFillGeneric = (() => {
   'use strict';
 
+  const Formats = OriginFillFormats;
+
   const CONTROL_SELECTOR =
     'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]):not([type="search"]):not([type="password"]), ' +
     'select, ' +
     'textarea, ' +
     '[contenteditable="true"]';
+
+  // ─── What isn't part of the application ────────────────────────
+
+  // Menus, site search, cookie notices, page footers
+  const PAGE_PARTS = 'nav, [role="navigation"], [role="search"], [role="banner"], [role="contentinfo"], footer, body > header, ' +
+    '#onetrust-consent-sdk, #CybotCookiebotDialog, #usercentrics-root, .osano-cm-window, #truste-consent-track, ' +
+    '[id*="cookie" i], [class*="cookie-" i], [class*="cookies" i], [aria-label*="cookie" i]';
+  // Boxes that catch robots: filling them gets an application thrown away
+  const TRAP = /\b(honey\s?pot|hp\s?field|leave\s+(this\s+)?(field\s+|box\s+)?(blank|empty|unchanged)|(do\s+not|don'?t)\s+(fill|enter|complete|write|type)|if\s+you\s+are\s+(a\s+)?human|bot\s?(field|trap|check)|anti\s?spam|(ro)?bots?\s+only)\b/i;
+
+  function isOutsideForm(element) {
+    const part = element.closest(PAGE_PARTS);
+    if (part && !part.matches('html, body, main, form') && !part.querySelector('input[type="file"]') &&
+      !(part.matches('[class*="cookie" i]') && part.querySelectorAll(CONTROL_SELECTOR).length > 12)) return true;
+    const form = element.closest('form');
+    return !!form && isSearchForm(form);
+  }
+
+  /** "Find jobs by keyword and location", not an application. */
+  function isSearchForm(form) {
+    if (form.querySelector('input[type="file"], input[type="email"], textarea')) return false;
+    if (form.querySelectorAll(CONTROL_SELECTOR).length > 6) return false;
+    if (form.getAttribute('role') === 'search' || form.querySelector('input[type="search"]')) return true;
+    const names = ['id', 'name', 'class'].map(a => form.getAttribute(a) || '').join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+    if (/\b(job\s?)?search\b/i.test(names) || /\/(job-?)?search([/?]|$)/i.test(form.getAttribute('action') || '')) return true;
+    const button = form.querySelector('button:not([type="button"]), input[type="submit"]');
+    return !!button && /^(search|find|filter|show)\b/i.test(OriginFillDom.getText(button) || button.value || '');
+  }
+
+  /**
+   * Whether a person can see and use a control. Uploads and styled tick boxes hide the real
+   * control behind their button or label; anything else out of sight is not for people.
+   */
+  function isShown(element) {
+    if (element.type === 'file') {
+      for (let el = element, i = 0; el && i < 4; el = el.parentElement, i++) if (OriginFillDom.isVisible(el)) return true;
+      return false;
+    }
+    if (element.type === 'radio' || element.type === 'checkbox') {
+      return OriginFillDom.isInSight(element) || labelsOf(element).some(OriginFillDom.isInSight) ||
+        // Drawn over an invisible input of full size (Material, Bootstrap switches)
+        (OriginFillDom.isVisible(element) && !!element.parentElement && OriginFillDom.isInSight(element.parentElement));
+    }
+    // A drop-down you can't type in keeps an invisible input inside the box you see (react-select)
+    if (OriginFillLists.isPickOnly(element)) return !!element.parentElement && OriginFillDom.isInSight(element.parentElement);
+    return OriginFillDom.isInSight(element);
+  }
+
+  function labelsOf(input) {
+    const root = input.getRootNode();
+    const linked = input.id && root.querySelectorAll ? Array.from(root.querySelectorAll(`label[for="${CSS.escape(input.id)}"]`)) : [];
+    return [...linked, input.closest('label')].filter(Boolean);
+  }
 
   // ─── Generic Field Discovery ───────────────────────────────────
 
@@ -34,14 +89,14 @@ var OriginFillGeneric = (() => {
     OriginFillDom.deepQueryAll(root, CONTROL_SELECTOR).forEach(element => {
       if (element.disabled) return;
       // Hidden helper inputs, but not the <select> behind a Select2 / Chosen box (also aria-hidden)
-      if (element.getAttribute('aria-hidden') === 'true' && !(element.tagName === 'SELECT' && enhancedWidget(element))) return;
+      if (element.getAttribute('aria-hidden') === 'true' && !(element.tagName === 'SELECT' && OriginFillLists.enhancedWidget(element))) return;
       // A read-only box that opens a list is a dropdown (handled with the button dropdowns)
       if (element.readOnly) return;
-      if (element.tagName !== 'SELECT' && element.closest(WIDGET.container)) return;
+      if (element.tagName !== 'SELECT' && element.closest(OriginFillLists.CONTAINER)) return;
 
-      const isFile = element.type === 'file';
-      const isEnhancedSelect = element.tagName === 'SELECT' && enhancedWidget(element);
-      if (!isFile && !isEnhancedSelect && !OriginFillDetector.isVisible(element)) return;
+      const isEnhancedSelect = element.tagName === 'SELECT' && OriginFillLists.enhancedWidget(element);
+      if (!isEnhancedSelect && !isShown(element)) return;
+      if (isOutsideForm(element) || isTrap(element) || isHelperBox(element)) return;
 
       // Radio buttons: one field per group
       if (element.type === 'radio') {
@@ -66,10 +121,122 @@ var OriginFillGeneric = (() => {
     collectChoiceWidgets(root, profile, results);
     collectListboxButtons(root, profile, results);
 
-    assignEntryIndexes(results);
+    sortByPosition(results);
+    results.forEach(field => placeLocation(field, results));
+    results.splice(0, results.length, ...results.filter(field => field.fieldType || !field.wasGuess || field.required));
+    markPhoneCodes(results);
+    OriginFillFieldMapper.assignEntryIndexes(results, profile);
+    lookAround(results);
     OriginFillLogger.info(`Generic: Found ${results.length} fillable fields`);
     return results;
   }
+
+  function isTrap(element) {
+    const names = [element.name, element.id, element.getAttribute('aria-label'), element.placeholder].filter(Boolean).join(' ').replace(/[_-]+/g, ' ');
+    return TRAP.test(names) || (element.type !== 'radio' && TRAP.test(OriginFillDetector.getInputLabel(element)));
+  }
+
+  /** The hidden tick box behind a pair of Yes / No buttons (Ashby): the buttons are the question. */
+  function isHelperBox(element) {
+    return element.type === 'checkbox' && !!element.parentElement && !!yesNoButtons(element.parentElement);
+  }
+
+  /** The Yes and No buttons directly inside an element, when it holds such a pair. */
+  function yesNoButtons(container) {
+    const buttons = Array.from(container.children).filter(b => b.matches('button, [role="button"]') && OriginFillDom.isVisible(b));
+    if (buttons.length < 2 || buttons.length > 4) return null;
+    const texts = buttons.map(b => OriginFillDom.getText(b).toLowerCase());
+    return texts.includes('yes') && texts.includes('no') ? buttons : null;
+  }
+
+  /** Top to bottom, as a person fills a form: a country before its states, an entry at a time. */
+  function sortByPosition(fields) {
+    const outer = (node) => {
+      let el = node;
+      while (el.getRootNode && el.getRootNode().host) el = el.getRootNode().host;
+      return el;
+    };
+    const places = new Map(fields.map((f, i) => [f, { el: outer(f.element), i }]));
+    fields.sort((a, b) => {
+      const x = places.get(a);
+      const y = places.get(b);
+      if (x.el === y.el) return x.i - y.i;
+      // eslint-disable-next-line no-bitwise
+      return x.el.compareDocumentPosition(y.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    });
+  }
+
+  /** What a field means with the others there: is this the only place for the whole address? */
+  function lookAround(fields) {
+    const has = (types) => fields.some(f => types.includes(f.fieldType));
+    fields.forEach(field => {
+      if (field.fieldType === 'address' && ['text', 'textarea'].includes(field.control) && !/\b(street|line|1)\b/i.test(field.label) &&
+        !has(['address2', 'city', 'state', 'zipCode', 'country', 'currentLocation'])) field.fieldType = 'fullAddress';
+      if (field.fieldType === 'workEndDate') field.hasCurrentBox = fields.some(f => f.fieldType === 'isCurrent' && f.index === field.index);
+    });
+  }
+
+  /**
+   * A label that only says "Location": beside a job title or a college it's that entry's, on a
+   * form that asks who you are it's where you live, and anywhere else (a list of jobs) it's
+   * neither.
+   */
+  function placeLocation(field, fields) {
+    if (!field.wasGuess) return;
+    const PERSON = ['email', 'phone', 'firstName', 'lastName', 'fullName', 'resume'];
+    const holds = (box, types) => fields.some(f => f !== field && types.includes(f.fieldType) && box.contains(f.element));
+    for (let box = field.element.parentElement, depth = 0; box && box !== document.body && depth < 6; box = box.parentElement, depth++) {
+      if (holds(box, PERSON)) return;
+      const section = holds(box, ['company', 'jobTitle']) ? 'work' : holds(box, ['institution', 'degree', 'fieldOfStudy']) ? 'education' : null;
+      if (!section) continue;
+      field.fieldType = section === 'work' ? 'workLocation' : 'eduLocation';
+      field.section = section;
+      return;
+    }
+    if (!fields.some(f => PERSON.includes(f.fieldType))) field.fieldType = null;
+  }
+
+  /**
+   * A phone box with a list for the country code beside it takes the rest of the number. In
+   * such a pair the list may only be called "Country" (Greenhouse: "India +91").
+   */
+  function markPhoneCodes(fields) {
+    const isList = (f) => ['select', 'combobox', 'listbox'].includes(f.control);
+    fields.filter(f => f.fieldType === 'phone').forEach(phone => {
+      const start = phone.element.parentElement;
+      const box = start && (start.closest('fieldset, [role="group"]') || start.closest('[class*="phone" i]'));
+      const inBox = box ? fields.filter(f => f !== phone && isList(f) && box.contains(f.element)) : [];
+      const beside = inBox.length === 1 && fields.filter(f => box.contains(f.element)).length <= 4 ? inBox[0] : null;
+      if (beside && (!beside.fieldType || beside.fieldType === 'country')) {
+        beside.fieldType = 'phoneCountryCode';
+        beside.confidence = 'high';
+      }
+      phone.codeList = !!beside || fields.some(f => f.fieldType === 'phoneCountryCode' && isList(f));
+    });
+  }
+
+  const DATE_WORD = /^((select|choose|enter)\s+)?(a\s+)?(day|month|year|dd|mm|mmm|yyyy|yy)$/i;
+
+  /**
+   * The label of a "Day", "Month" or "Year" box with what the date is: "From" + "Month",
+   * "Date of birth" + "Year".
+   */
+  function wholeDateLabel(element, label) {
+    const hint = element.tagName === 'SELECT' && element.options.length ? element.options[0].textContent.trim() : element.placeholder || '';
+    const own = DATE_WORD.test(label) ? label : !label && DATE_WORD.test(hint) ? hint : '';
+    if (!own) return label;
+    let box = element.parentElement;
+    for (let depth = 0; box && depth < 4; depth++, box = box.parentElement) {
+      const parts = Array.from(box.querySelectorAll('select, input:not([type="hidden"])'));
+      if (parts.length > 3) break;
+      if (parts.length < 2) continue;
+      const lead = groupQuestionText(parts);
+      if (lead && !DATE_WORD.test(lead)) return `${lead} ${own.replace(/^(select|choose|enter)\s+/i, '')}`;
+    }
+    return own;
+  }
+
+  const BARE_ANSWER = /^(yes|i\s+(agree|accept|consent|acknowledge|confirm|understand|certify)|agreed?|accept(ed)?|acknowledged?|confirm(ed)?|understood)\b.{0,12}$/i;
 
   /**
    * Build a field descriptor for one control.
@@ -79,22 +246,31 @@ var OriginFillGeneric = (() => {
    */
   function describe(element, profile) {
     let control = controlKind(element);
-    let label = OriginFillDetector.getInputLabel(element);
+    let label = wholeDateLabel(element, OriginFillDetector.getInputLabel(element));
     let radios = null;
     let checkboxes = null;
+    let unnamed = false;
 
     if (control === 'radio') {
       const scope = element.getRootNode().querySelectorAll ? element.getRootNode() : document;
       radios = element.name
         ? Array.from(scope.querySelectorAll(`input[type="radio"][name="${CSS.escape(element.name)}"]`))
         : Array.from((element.closest('fieldset, [role="radiogroup"]') || element.parentElement).querySelectorAll('input[type="radio"]'));
-      label = groupQuestionText(radios) || label;
+      const question = groupQuestionText(radios);
+      unnamed = !question && radios.length > 1;
+      label = question || label;
     } else if (control === 'checkbox') {
       const group = checkboxGroup(element);
       if (group.length > 1) {
         checkboxes = group;
         control = 'checkboxGroup';
-        label = groupQuestionText(group) || label;
+        const question = groupQuestionText(group);
+        unnamed = !question;
+        label = question || label;
+      } else if (BARE_ANSWER.test(label)) {
+        // "I acknowledge" alone doesn't say what
+        const question = groupQuestionText([element]);
+        if (question) label = `${question} — ${label}`;
       }
     }
     const options = radios || checkboxes;
@@ -103,18 +279,21 @@ var OriginFillGeneric = (() => {
     if (options) {
       const hints = [element.name].filter(Boolean);
       const { section } = OriginFillFieldMapper.detectSectionContext(element);
-      const result = OriginFillFieldMapper.classifyText({ label, hints, control: 'text', section });
+      const result = OriginFillFieldMapper.classifyText({ label: unnamed ? '' : label, hints, control: 'choice', section, several: control === 'checkboxGroup' });
       detection = { ...result, profilePath: OriginFillFieldMapper.FIELD_TO_PROFILE[result.fieldType] || null };
     } else {
-      detection = OriginFillFieldMapper.detectFieldType(element);
+      detection = OriginFillFieldMapper.detectFieldType(element, label, { several: !!element.multiple || (control === 'combobox' && OriginFillLists.takesSeveral(element)) });
     }
+
+    const wasGuess = !detection.fieldType && !options && control !== 'file' && /^location$/i.test(label);
+    if (wasGuess) detection = { fieldType: 'currentLocation', confidence: 'low', profilePath: null };
 
     const savedAnswer = !detection.fieldType && profile && label
       ? OriginFillFieldMapper.findSavedAnswer(profile, label)
       : null;
     const contextText = options ? `${label} ${options.map(radioLabel).join(' ')}` : '';
-    const commonQuestion = !detection.fieldType && label ? OriginFillFAQ.match(label, contextText) : null;
-    if (!detection.fieldType && !savedAnswer && !commonQuestion) return null;
+    const required = isRequired(options || [element]);
+    if (!detection.fieldType && !savedAnswer && !worthListing(unnamed ? '' : label, contextText, required, control)) return null;
 
     const { section, index, entry } = OriginFillFieldMapper.detectSectionContext(element);
     return {
@@ -126,31 +305,49 @@ var OriginFillGeneric = (() => {
       dropZone: null,
       label: label || element.name || element.id || detection.fieldType,
       contextText,
+      unnamed,
       automationId: element.getAttribute('data-automation-id') || '',
       fieldType: detection.fieldType,
-      required: element.required || element.getAttribute('aria-required') === 'true',
+      required,
       section: section || OriginFillFieldMapper.SECTION_OF_FIELD[detection.fieldType] || null,
       index,
       entry,
       profilePath: detection.profilePath,
       inputType: OriginFillFieldMapper.getInputType(element),
       confidence: detection.confidence,
+      wasGuess,
       source: 'generic'
     };
   }
 
   /**
-   * The visible replacement of a hidden <select> (Select2, Chosen, Selectize, Tom Select).
-   * They keep the real <select> in the page and follow its change events. Select2 4 and
-   * Chosen put their box after the <select>, Select2 3 before it (with id "s2id_<id>").
+   * Whether a question without a profile value belongs in the report: a common question, one
+   * the person must answer, or one only they may (legal status, health, pay…).
    */
-  function enhancedWidget(select) {
-    const candidates = [
-      select.nextElementSibling,
-      select.previousElementSibling,
-      select.id ? document.getElementById(`s2id_${select.id}`) : null
+  function worthListing(label, contextText, required, control) {
+    if (!label && !contextText) return false;
+    return required || !!OriginFillFAQ.match(label, contextText, { control }) ||
+      OriginFillFieldMapper.isSensitiveText(label, { isTextarea: control === 'textarea' || control === 'richtext' }).isSensitive;
+  }
+
+  const REQUIRED_MARK = /[*✱∗]|\(\s*required\s*\)|\brequired\s*$/i;
+
+  /** Marked as required by attribute, or by the "*" in its label. */
+  function isRequired(controls) {
+    if (controls.some(el => el.required || el.getAttribute('aria-required') === 'true')) return true;
+    const [first] = controls;
+    const root = first.getRootNode();
+    if (controls.length > 1) {
+      const group = first.closest('fieldset, [role="radiogroup"], [role="group"]');
+      if (group && group.getAttribute('aria-required') === 'true') return true;
+      return REQUIRED_MARK.test(groupQuestionSource(controls).trim());
+    }
+    const labels = [
+      first.id && root.querySelector ? root.querySelector(`label[for="${CSS.escape(first.id)}"]`) : null,
+      first.closest('label'),
+      ...(first.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => root.getElementById ? root.getElementById(id) : null)
     ];
-    return candidates.find(el => el && el.matches(WIDGET.container) && OriginFillDom.isVisible(el)) || null;
+    return labels.some(el => el && REQUIRED_MARK.test(el.textContent.trim()));
   }
 
   function controlKind(element) {
@@ -165,45 +362,78 @@ var OriginFillGeneric = (() => {
       case 'date':
       case 'month': return 'native-date';
     }
-    if (element.getAttribute('role') === 'combobox' || element.getAttribute('aria-autocomplete') === 'list') return 'combobox';
-    return 'text';
+    if (element.getAttribute('role') === 'combobox' || /^(list|both)$/.test(element.getAttribute('aria-autocomplete') || '')) return 'combobox';
+    return OriginFillLists.hasSuggestions(element) ? 'combobox' : 'text';
   }
 
   /**
-   * The question a radio group answers (fieldset legend or labelled group).
+   * The question a group of options answers (fieldset legend or labelled group), as written.
+   * A box around more than these options names a part of the form, not the question.
    */
-  function groupQuestion(radio) {
-    const group = radio.closest('fieldset, [role="radiogroup"]');
+  function groupQuestion(inputs) {
+    const group = inputs[0].closest('fieldset, [role="radiogroup"], [role="group"]');
     if (!group) return '';
+    const others = Array.from(group.querySelectorAll('input:not([type="hidden"]), select, textarea'))
+      .filter(el => !inputs.includes(el) && !inputs.some(input => input.contains(el) || (input.type && input.type === el.type && input.name === el.name)));
+    if (others.length > 1) return ''; // One more may be the "Other, please specify" box
     const legend = group.querySelector('legend');
-    if (legend) return OriginFillDom.cleanLabel(legend.textContent);
+    if (legend) return OriginFillDetector.shownText(legend) || legend.textContent;
     const labelledBy = group.getAttribute('aria-labelledby');
     if (labelledBy) {
-      return OriginFillDom.cleanLabel(labelledBy.split(/\s+/).map(id => document.getElementById(id)?.textContent || '').join(' '));
+      const root = group.getRootNode();
+      return labelledBy.split(/\s+/).map(id => ((root.getElementById && root.getElementById(id)) || document.getElementById(id))?.textContent || '').join(' ');
     }
-    return OriginFillDom.cleanLabel(group.getAttribute('aria-label') || '');
+    return group.getAttribute('aria-label') || '';
   }
 
   /**
    * The tick boxes answering the same question as this one: same name, or the other boxes of
-   * its option list (<fieldset>, role=group, <ul>). A lone box (a consent tick) is its own.
+   * its option list. A lone box (a consent tick) is its own, and so is each of several
+   * declarations in one frame ("I agree to…", "I certify…").
    * @param {HTMLInputElement} box
    * @returns {HTMLInputElement[]}
    */
   function checkboxGroup(box) {
-    const visible = (list) => list.filter(b => !b.disabled && OriginFillDetector.isVisible(b));
+    const usable = (list) => list.filter(b => !b.disabled && isShown(b));
     if (box.name) {
       const scope = box.form || (box.getRootNode().querySelectorAll ? box.getRootNode() : document);
-      const named = visible(Array.from(scope.querySelectorAll(`input[type="checkbox"][name="${CSS.escape(box.name)}"]`)));
+      // Some forms name a box after its text: "Prefer not to say" is in several questions
+      const question = box.closest('fieldset, [role="group"]');
+      const named = usable(Array.from(scope.querySelectorAll(`input[type="checkbox"][name="${CSS.escape(box.name)}"]`))
+        .filter(b => b.closest('fieldset, [role="group"]') === question));
       if (named.length > 1) return named;
     }
+    const OTHERS = 'input:not([type="checkbox"]):not([type="hidden"]), select, textarea';
     const list = box.closest('fieldset, [role="group"], ul, ol');
-    if (list && !list.querySelector('input:not([type="checkbox"]):not([type="hidden"]), select, textarea')) {
-      const boxes = visible(Array.from(list.querySelectorAll('input[type="checkbox"]')));
-      if (boxes.length > 1 && boxes.length <= 30) return boxes;
+    if (list && !list.querySelector(OTHERS)) {
+      const boxes = usable(Array.from(list.querySelectorAll('input[type="checkbox"]')));
+      if (boxes.length > 1 && boxes.length <= 30) {
+        if (hasBothAnswers(boxes) || !boxes.some(isDeclaration)) return boxes;
+      }
+      // "Hispanic or Latino" says something by itself too, but here it's one of the answers
+      if (boxes.length > 1 && boxes.length <= 80) return !boxes.every(isAgreement) && asksForChoice(groupQuestionText(boxes)) ? boxes : [box];
+    }
+    // "Yes, I have a disability" / "No, I don't" / "I do not want to answer" in plain <div>s
+    for (let el = box.parentElement, depth = 0; el && el !== document.body && depth < 5; el = el.parentElement, depth++) {
+      if (el.querySelector(OTHERS)) break;
+      const boxes = Array.from(el.querySelectorAll('input[type="checkbox"]'));
+      if (boxes.length > 6) break;
+      if (boxes.length > 1 && hasBothAnswers(boxes)) return usable(boxes);
     }
     return [box];
   }
+
+  const STATEMENT = /^(i|we|by\s+\w+ing)\b/i;
+  // "Race", "Veteran status" or anything put as a question, but not "Declarations"
+  const asksForChoice = (question) => {
+    if (/\?\s*$/.test(question) || /\b(select|choose|check|tick|mark|pick)\s+(all|any|one|the|your|as)\b|\b(apply|applies)\s*\)?\s*$/i.test(question)) return true;
+    const common = question && OriginFillFAQ.match(question);
+    return !!common && common.group !== 'consent';
+  };
+  const AGREES = /^(i|we|by\s+\w+ing)\b.{0,60}\b(agree|consent|certify|confirm|acknowledge|understand|accept|declare|attest|affirm|authori[sz]e|have\s+read)\b/i;
+  const isAgreement = (box) => AGREES.test(radioLabel(box)) || ((OriginFillFAQ.match(radioLabel(box), '', { control: 'checkbox' }) || {}).group === 'consent');
+  const isDeclaration = (box) => STATEMENT.test(radioLabel(box)) || !!OriginFillFAQ.match(radioLabel(box), '', { control: 'checkbox' });
+  const hasBothAnswers = (boxes) => [/^yes\b/i, /^no\b/i].every(answer => boxes.some(box => answer.test(radioLabel(box))));
 
   /**
    * The question a group of options answers when it has no <legend>: the text just before its
@@ -213,13 +443,19 @@ var OriginFillGeneric = (() => {
    * @returns {string}
    */
   function groupQuestionText(inputs) {
-    const fromMarkup = groupQuestion(inputs[0]);
-    if (fromMarkup) return fromMarkup;
+    return OriginFillDom.cleanLabel(groupQuestionSource(inputs));
+  }
+
+  /** The same as written, with any "*" that marks it required. */
+  function groupQuestionSource(inputs) {
+    const fromMarkup = groupQuestion(inputs);
+    if (OriginFillDom.cleanLabel(fromMarkup)) return fromMarkup;
 
     const skip = 'input, select, textarea, button, script, style, [aria-hidden="true"]';
-    const usable = (text) => {
+    const usable = (text, shorten) => {
       const clean = OriginFillDom.cleanLabel(text);
-      return clean && !/^[\s\d+()\-–—.,:;*#/\\|]*$/.test(clean) && clean.length <= 300 ? clean : '';
+      if (!clean || /^[\s\d+()\-–—.,:;*#/\\|]*$/.test(clean)) return '';
+      return clean.length <= 300 ? text : shorten ? shorten() || endOf(text) : '';
     };
     let container = commonAncestor(inputs);
     for (let depth = 0; container && container !== document.body && depth < 4; depth++) {
@@ -229,10 +465,12 @@ var OriginFillGeneric = (() => {
         if (inputs.some(input => child.contains(input))) break;
         lead.push(child);
       }
-      const before = usable(lead.map(el => OriginFillDetector.shownText(el, skip)).join(' '));
+      const before = usable(OriginFillDetector.shownText(lead, skip), () => shortestAsk(lead, skip));
       if (before) return before;
-      // <div class="label">Pronouns</div><ul>…options…</ul>
-      const prev = container.previousElementSibling;
+      // <div class="label">Pronouns</div><ul>…options…</ul>. A long text here is read together
+      // with what is above it, one level up
+      let prev = container.previousElementSibling;
+      while (prev && prev.previousElementSibling && OriginFillDetector.isExplanation(prev)) prev = prev.previousElementSibling;
       if (prev && !prev.querySelector('input:not([type="hidden"]), select, textarea')) {
         const text = usable(OriginFillDetector.shownText(prev, skip));
         if (text) return text;
@@ -242,17 +480,26 @@ var OriginFillGeneric = (() => {
     return '';
   }
 
+  /** The part of a long text that holds the question: "Race" above a page of definitions. */
+  function shortestAsk(parts, skip) {
+    const texts = parts.map(el => ({ el, text: OriginFillDetector.shownText(el, skip) }))
+      .filter(({ el, text }) => /\p{L}/u.test(text) && OriginFillDom.cleanLabel(text).length <= 300 && !/^\s*\(/.test(text) && !OriginFillDetector.isExplanation(el)).reverse();
+    const best = texts.find(({ text }) => /\?[\s*✱∗]*$/.test(text)) || texts.find(({ el }) => el.matches('label, legend')) || texts[0];
+    return best ? best.text : '';
+  }
+
+  /** The question at the end of a long introduction: its last sentence. */
+  function endOf(text) {
+    const sentences = text.match(/[^.?!]+(?:[.?!]+(?!\s|$)[^.?!]*)*[.?!]*[\s*✱∗]*/g) || [];
+    let end = '';
+    while (sentences.length && end.trim().split(/\s+/).length < 4) end = sentences.pop() + end;
+    return OriginFillDom.cleanLabel(end).length <= 300 ? end.trim() : '';
+  }
+
   function commonAncestor(elements) {
     let node = elements[0].parentElement;
     while (node && !elements.every(el => node.contains(el))) node = node.parentElement;
     return node;
-  }
-
-  /**
-   * Repeating fields without an explicit entry number get one by position.
-   */
-  function assignEntryIndexes(fields) {
-    OriginFillFieldMapper.assignEntryIndexes(fields);
   }
 
   /**
@@ -282,10 +529,12 @@ var OriginFillGeneric = (() => {
         return picked.length ? picked.join(', ') : null;
       }
       case 'listbox': {
-        const shown = OriginFillDom.cleanLabel(el.matches('input') ? el.value : OriginFillDom.getText(el));
-        return shown && !/^(select|choose|please select|--)/i.test(shown) ? shown : null;
+        return OriginFillLists.buttonValue(el) || null;
       }
+      case 'combobox':
+        return OriginFillLists.comboValue(el) || null;
       case 'select':
+        if (el.multiple) return Array.from(el.selectedOptions).filter(o => o.value !== '').map(o => o.textContent.trim()).join(', ') || null;
         return el.value ? (el.options[el.selectedIndex]?.textContent.trim() || el.value) : null;
       case 'richtext':
         return OriginFillDom.getText(el) || null;
@@ -311,47 +560,66 @@ var OriginFillGeneric = (() => {
     }
 
     const element = field.element;
-    const candidates = context.candidates && context.candidates.length
+    const { place } = context;
+    const asText = (c) => (c === true ? 'Yes' : c === false ? 'No' : String(c));
+    let wordings = (context.candidates && context.candidates.length
       ? context.candidates
-      : OriginFillFieldMapper.getValueAliases(field.fieldType, value);
+      : OriginFillFieldMapper.getValueAliases(field.fieldType, value)).map(asText);
+    // Several answers (skills, languages): each with its own wordings
+    const many = context.many || (Array.isArray(value) ? value.filter(Boolean).map(v => OriginFillFieldMapper.getValueAliases(field.fieldType, v)) : null);
     // A college or course the list doesn't have gets "Other" / "Not listed"
     const allowOther = OriginFillFieldMapper.allowsOtherOption(field.fieldType);
+    const choice = { fieldType: field.fieldType, place, many };
+    const list = { allowOther, place, many };
     try {
+      if (['select', 'combobox', 'listbox'].includes(field.control)) {
+        const dated = dateOf(field, value, context);
+        if (dated) {
+          const part = (field.control === 'select' && Formats.datePartOfOptions(Array.from(element.options).map(o => o.textContent))) || datePartOf(field);
+          wordings = Formats.dateWordings(dated.date, part);
+          const onlyYear = (missing) => ({ success: false, skip: true, note: `Your profile has only the year here — add the ${missing} in Settings` });
+          if (wordings.length === 0) return onlyYear(part);
+          if (field.control === 'select') {
+            const result = await OriginFillDom.selectNativeOption(element, wordings, { fieldType: field.fieldType });
+            // "May 2026" or "December 2026"?
+            const isThatYear = (o) => o.textContent.includes(dated.date.year) && NAMES_MONTH.test(o.textContent);
+            return !result.success && !dated.date.month && Array.from(element.options).some(isThatYear) ? onlyYear('month') : result;
+          }
+        }
+      }
       switch (field.control) {
         case 'select': {
           // A list that loads its options as you type has (almost) none in the page yet
-          const widget = enhancedWidget(element);
-          if (widget && loadsOptionsAsYouType(element)) return await fillWidgetList(field, widget, candidates, { allowOther });
-          return await OriginFillDom.selectNativeOption(element, candidates, { allowOther, fieldType: field.fieldType });
+          const widget = OriginFillLists.enhancedWidget(element);
+          if (widget && OriginFillLists.loadsOptionsAsYouType(element)) return await OriginFillLists.fillWidgetList(field, widget, wordings, list);
+          return await OriginFillDom.selectNativeOption(element, wordings, { ...choice, allowOther });
         }
         case 'checkbox':
           return await OriginFillDom.setCheckbox(element, value === true || /^(true|yes|y|1)$/i.test(String(value)));
         case 'radio':
-          return await OriginFillDom.chooseRadio(field.parts.radios, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)), radioLabel);
+          return await OriginFillDom.chooseRadio(field.parts.radios, wordings, radioLabel, choice);
         case 'checkboxGroup':
-          return await OriginFillDom.chooseCheckboxes(field.parts.checkboxes, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)), radioLabel);
+          return await OriginFillDom.chooseCheckboxes(field.parts.checkboxes, wordings, radioLabel, choice);
         case 'ariaRadio':
         case 'buttonChoice':
-          return await chooseOption(field, candidates.map(c => c === true ? 'Yes' : c === false ? 'No' : String(c)));
+          return await chooseOption(field, wordings, choice);
         case 'ariaCheckbox':
           return field.parts.options.length === 1
             ? await OriginFillDom.setCheckbox(field.parts.options[0], value === true || /^(true|yes|y|1)$/i.test(String(value)))
-            : await OriginFillDom.chooseCheckboxes(field.parts.options, candidates.map(String), optionText);
+            : await OriginFillDom.chooseCheckboxes(field.parts.options, wordings, optionText, choice);
         case 'listbox':
-          return await fillListboxButton(field, candidates, { allowOther });
+          return await OriginFillLists.fillListboxButton(field, wordings, list);
         case 'richtext':
           return await OriginFillDom.fillRichText(element, toText(field, value));
-        case 'native-date':
-          return await OriginFillDom.fillText(element, OriginFillWorkday.normalizeDate(String(value), element));
         case 'combobox':
-          return await fillCombobox(field, value, { allowOther });
+          return await OriginFillLists.fillCombobox(field, wordings, { ...list, text: toText(field, value) });
         case 'file':
           return { success: false, note: 'File uploads are handled by the filler' };
         default:
           if (field.fieldType === 'phone' && element.closest('.iti, .intl-tel-input')) {
             return await fillFlagPhone(field, String(value), context.profile);
           }
-          return await OriginFillDom.fillText(element, toText(field, value));
+          return await fillBox(field, value, context);
       }
     } catch (err) {
       OriginFillLogger.error('Generic fillField error:', err);
@@ -359,22 +627,100 @@ var OriginFillGeneric = (() => {
     }
   }
 
+  // ─── One box ───────────────────────────────────────────────────
+
+  const DATE_TYPES = new Set(['workStartDate', 'workEndDate', 'eduStartYear', 'eduEndYear', 'todayDate']);
+  const NAMES_MONTH = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|spring|summer|fall|autumn|winter)/i;
+
+  /** Which part of a date a field holds, going by its label, then its placeholder and name. */
+  function datePartOf(field) {
+    const el = field.element;
+    return Formats.datePart(field.label) || Formats.datePart(el.placeholder) || Formats.datePart(el.name) || Formats.datePart(el.id);
+  }
+
+  /**
+   * The date a value stands for, when the field asks for one.
+   * @returns {{ date: Object, note: string }|null}
+   */
+  function dateOf(field, value, { profile, isDate }) {
+    if (Array.isArray(value) || typeof value === 'boolean') return null;
+    const asked = field.control === 'native-date' || (field.element.tagName === 'INPUT' && Formats.hasDateFormat(field.element));
+    if (!asked && !isDate && !DATE_TYPES.has(field.fieldType)) return null;
+    const date = OriginFillFieldMapper.parseDate(value, OriginFillFieldMapper.dateOrderFor(profile));
+    if (date && !date.current) return { date, note: '' };
+    const fromToday = asked ? Formats.dateAfter(String(value)) : null; // "30 days" → a date
+    return fromToday ? { date: fromToday, note: `"${value}" from today — please check` } : null;
+  }
+
+  /**
+   * What to type into a box: the value in the shape it asks for, then other shapes to try when
+   * the page refuses that.
+   * @returns {{ forms: string[], note: string }}
+   */
+  function boxForms(field, value, context = {}) {
+    const el = field.element;
+    const text = toText(field, value);
+    const { profile } = context;
+    if (el.tagName === 'INPUT' && !Array.isArray(value) && typeof value !== 'boolean') {
+      const dated = dateOf(field, value, context);
+      if (dated) {
+        // A graduation or start "year" box unless it says otherwise
+        const yearOnly = /^edu/.test(field.fieldType || '') && !Formats.hasDateFormat(el) && !/\b(date|month)\b/i.test(field.label) ? 'year' : null;
+        const written = Formats.dateFor(el, dated.date, { order: OriginFillFieldMapper.dateOrderFor(profile), part: datePartOf(field) || yearOnly });
+        return { forms: [written.text], note: [dated.note, written.note].filter(Boolean).join('; ') };
+      }
+      if (field.fieldType === 'eduEndMonth' && (Formats.wantsNumber(el) || el.maxLength === 2 || /^\s*mm\s*$/i.test(el.placeholder || ''))) {
+        return { forms: OriginFillFieldMapper.getValueAliases('eduEndMonth', text).filter(v => /^\d+$/.test(v)), note: '' };
+      }
+      if (field.fieldType === 'phone') {
+        return { forms: Formats.phoneForms(el, text, { dialCode: dialCodeOf(profile), hasCodeList: field.codeList, label: field.label }), note: '' };
+      }
+      if ((Formats.wantsNumber(el) || Formats.namesUnit(field.label)) && !/^\s*\d+(\.\d+)?\s*$/.test(text)) {
+        const number = Formats.numberFor(text, field.label);
+        if (number) return { forms: [number.text], note: number.note };
+      }
+    }
+    const { text: fitted, note } = Formats.fitLength(text, el.maxLength);
+    return { forms: [fitted], note };
+  }
+
+  async function fillBox(field, value, context) {
+    const el = field.element;
+    const { forms, note } = boxForms(field, value, context);
+    let result = { success: false, note: `"${toText(field, value)}" is too long for this box` };
+    for (const text of forms) {
+      result = await OriginFillDom.fillText(el, text);
+      if (result.success && !Formats.complaint(el)) break;
+    }
+    const problem = result.success ? Formats.complaint(el) : '';
+    return { ...result, note: [result.note, note, problem && `The form doesn't accept this: ${problem}`].filter(Boolean).join('; ') };
+  }
+
+  /** Whether a text box already holds what would be typed. */
+  function holds(field, value, context) {
+    if (!['text', 'textarea', 'native-date'].includes(field.control)) return false;
+    const current = field.element.value.trim();
+    return !!current && boxForms(field, value, context).forms.some(form => form.trim() === current || OriginFillDom.isReformatted(current, form));
+  }
+
+  /** The person's calling code: "+91". */
+  function dialCodeOf(profile) {
+    const personal = (profile && profile.personal) || {};
+    const own = String(personal.phoneCountryCode || '').match(/\d{1,4}/) || String(personal.phone || '').match(/^\s*\+\s*(\d{1,4})(?=[\s.\-(])/);
+    const code = own ? own[1] || own[0] : OriginFillFieldMapper.dialCodeForCountry(personal.country);
+    return code ? `+${code}` : '';
+  }
+
   function toText(field, value) {
-    if (Array.isArray(value)) return field.fieldType === 'skills' ? value.join(', ') : value.filter(Boolean).join('\n');
+    if (Array.isArray(value)) return ['skills', 'certifications'].includes(field.fieldType) ? value.join(', ') : value.filter(Boolean).join('\n');
     if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-    if (['workStartDate', 'workEndDate'].includes(field.fieldType)) {
-      return OriginFillWorkday.normalizeDate(String(value), field.element) || String(value);
-    }
-    if (['eduStartYear', 'eduEndYear'].includes(field.fieldType)) {
-      const date = OriginFillFieldMapper.parseDate(value);
-      return date && date.year ? String(date.year) : String(value);
-    }
     return String(value);
   }
 
   function radioLabel(radio) {
     if (radio.id) {
-      const label = document.querySelector(`label[for="${CSS.escape(radio.id)}"]`);
+      const root = radio.getRootNode().querySelector ? radio.getRootNode() : document;
+      const label = root.querySelector(`label[for="${CSS.escape(radio.id)}"]`);
       if (label) return OriginFillDom.cleanLabel(label.textContent);
     }
     const parent = radio.closest('label');
@@ -388,12 +734,8 @@ var OriginFillGeneric = (() => {
   async function fillFlagPhone(field, phone, profile) {
     const input = field.element;
     const picker = input.closest('.iti, .intl-tel-input');
-    const configured = String(profile?.personal?.phoneCountryCode || '').match(/\d{1,4}/);
-    const inNumber = phone.trim().match(/^\+\s*(\d{1,4})[\s.-]/);
-    const dialCode = configured ? configured[0]
-      : inNumber ? inNumber[1]
-      : OriginFillFieldMapper.dialCodeForCountry(profile?.personal?.country);
-    const national = inNumber ? phone.trim().slice(inNumber[0].length).trim() : phone.trim();
+    const dialCode = dialCodeOf(profile).slice(1);
+    const national = Formats.nationalNumber(phone, dialCode);
 
     let note = '';
     const shown = OriginFillDom.getText(picker.querySelector('.iti__selected-dial-code, .selected-dial-code'));
@@ -428,9 +770,6 @@ var OriginFillGeneric = (() => {
       picker.querySelector(`.iti__selected-flag[title*="+${dialCode}"], .iti__selected-country[title*="+${dialCode}"]`), { timeout: 1000 }));
   }
 
-  /**
-   * Type-to-search comboboxes (react-select and friends): type, wait for options, click one.
-   */
   // ─── Questions without form controls ───────────────────────────
 
   /**
@@ -440,7 +779,7 @@ var OriginFillGeneric = (() => {
   function collectChoiceWidgets(root, profile, results) {
     const groups = new Map(); // container → { control, options }
     OriginFillDom.deepQueryAll(root, '[role="radio"], [role="checkbox"]').forEach(el => {
-      if (el.matches('input') || el.closest('#originfill-panel-host') || !OriginFillDetector.isVisible(el)) return;
+      if (el.matches('input') || el.closest('#originfill-panel-host') || !OriginFillDom.isVisible(el) || isOutsideForm(el)) return;
       const role = el.getAttribute('role');
       const container = el.closest(role === 'radio' ? '[role="radiogroup"]' : '[role="group"], [role="list"], fieldset') ||
         (el.parentElement && el.parentElement.parentElement);
@@ -454,10 +793,8 @@ var OriginFillGeneric = (() => {
     OriginFillDom.deepQueryAll(root, 'button, [role="button"]').forEach(button => {
       const container = button.parentElement;
       if (!container || groups.has(container) || !/^(yes|no)$/i.test(OriginFillDom.getText(button))) return;
-      const buttons = Array.from(container.children).filter(b => b.matches('button, [role="button"]') && OriginFillDetector.isVisible(b));
-      const texts = buttons.map(b => OriginFillDom.getText(b).toLowerCase());
-      if (buttons.length < 2 || buttons.length > 4 || !texts.includes('yes') || !texts.includes('no')) return;
-      if (container.querySelector('input:not([type="hidden"]), select, textarea')) return;
+      const buttons = yesNoButtons(container);
+      if (!buttons || container.querySelector('input:not([type="hidden"]):not([type="checkbox"]), select, textarea')) return;
       groups.set(container, { control: 'buttonChoice', options: buttons });
     });
 
@@ -468,10 +805,10 @@ var OriginFillGeneric = (() => {
         : (ariaName(container) || groupQuestionText(options));
       if (!label) return;
       const contextText = `${label} ${options.map(optionText).join(' ')}`;
-      const classified = OriginFillFieldMapper.classifyText({ label, control: single ? 'checkbox' : 'text' });
+      const classified = OriginFillFieldMapper.classifyText({ label, control: single ? 'checkbox' : 'choice', several: control === 'ariaCheckbox' && !single });
       const saved = !classified.fieldType && profile ? OriginFillFieldMapper.findSavedAnswer(profile, label) : null;
-      const common = !classified.fieldType ? OriginFillFAQ.match(label, contextText) : null;
-      if (!classified.fieldType && !saved && !common) return;
+      const required = container.getAttribute('aria-required') === 'true' || isRequired(options);
+      if (!classified.fieldType && !saved && !worthListing(label, contextText, required, single ? 'checkbox' : control)) return;
       results.push({
         element: options[0],
         wrapper: container,
@@ -483,7 +820,7 @@ var OriginFillGeneric = (() => {
         contextText,
         automationId: '',
         fieldType: classified.fieldType,
-        required: [container, ...options].some(el => el.getAttribute('aria-required') === 'true'),
+        required,
         section: OriginFillFieldMapper.SECTION_OF_FIELD[classified.fieldType] || null,
         index: null,
         entry: null,
@@ -503,14 +840,14 @@ var OriginFillGeneric = (() => {
     const triggers = '[aria-haspopup="listbox"]:not(input):not(select), [role="combobox"]:not(input):not(select), ' +
       'input[readonly][aria-haspopup="listbox"], input[readonly][role="combobox"]';
     OriginFillDom.deepQueryAll(root, triggers).forEach(trigger => {
-      if (trigger.closest(WIDGET.container) || trigger.closest('.iti') || trigger.querySelector('input, select, textarea')) return;
-      if (!OriginFillDetector.isVisible(trigger) || results.some(f => (f.controls || [f.element]).includes(trigger))) return;
+      if (trigger.closest(OriginFillLists.CONTAINER) || trigger.closest('.iti') || trigger.querySelector('input, select, textarea')) return;
+      if (!OriginFillDom.isVisible(trigger) || isOutsideForm(trigger) || results.some(f => (f.controls || [f.element]).includes(trigger))) return;
       const label = OriginFillDetector.getInputLabel(trigger);
       if (!label) return;
       const classified = OriginFillFieldMapper.classifyText({ label, control: 'text' });
       const saved = !classified.fieldType && profile ? OriginFillFieldMapper.findSavedAnswer(profile, label) : null;
-      const common = !classified.fieldType ? OriginFillFAQ.match(label, '') : null;
-      if (!classified.fieldType && !saved && !common) return;
+      const required = isRequired([trigger]);
+      if (!classified.fieldType && !saved && !worthListing(label, '', required, 'listbox')) return;
       results.push({
         element: trigger,
         wrapper: trigger.parentElement,
@@ -522,7 +859,7 @@ var OriginFillGeneric = (() => {
         contextText: '',
         automationId: '',
         fieldType: classified.fieldType,
-        required: trigger.getAttribute('aria-required') === 'true',
+        required,
         section: OriginFillFieldMapper.SECTION_OF_FIELD[classified.fieldType] || null,
         index: null,
         entry: null,
@@ -556,9 +893,10 @@ var OriginFillGeneric = (() => {
    * Click the option of a role=radio group or Yes/No button pair that matches the answer.
    * Buttons that show no picked state are trusted if their look changed.
    */
-  async function chooseOption(field, candidates) {
+  async function chooseOption(field, candidates, { many, ...context }) {
     const options = field.parts.options.map(el => ({ el, text: optionText(el) }));
-    const match = OriginFillFuzzyMatch.pickOption(options, candidates, { fieldType: field.fieldType });
+    const answers = many && many.length ? many : [candidates];
+    const match = answers.map(wordings => OriginFillFuzzyMatch.pickOption(options, wordings, context)).find(Boolean);
     if (!match) return { success: false, note: `No option matches "${candidates[0]}" (options: ${options.map(o => o.text).join(', ')})` };
     if (isPicked(match.el)) return { success: true, note: '' };
 
@@ -569,281 +907,6 @@ var OriginFillGeneric = (() => {
     if (picked) return { success: true, note: '' };
     if (match.el.className !== before) return { success: true, note: '' };
     return { success: true, note: `Clicked "${match.text}" — please check it took` };
-  }
-
-  /**
-   * A dropdown drawn as a button: open it, pick the matching option (or "Other"), and check the
-   * button now shows it.
-   */
-  async function fillListboxButton(field, candidates, { allowOther = false } = {}) {
-    const trigger = field.element;
-    const shown = () => (trigger.matches('input') ? trigger.value : OriginFillDom.getText(trigger)) || '';
-    const shows = (text) => OriginFillFuzzyMatch.isSameText(shown(), text) || shown().toLowerCase().includes(String(text).toLowerCase());
-    OriginFillDom.scrollIntoView(trigger);
-    OriginFillDom.click(trigger);
-
-    const listbox = await OriginFillDom.waitFor(() => {
-      const id = trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns');
-      const root = trigger.getRootNode();
-      const owned = id ? ((root.getElementById && root.getElementById(id)) || document.getElementById(id)) : null;
-      if (owned && OriginFillDom.isVisible(owned)) return owned;
-      return OriginFillDom.deepQueryAll(document, '[role="listbox"]')
-        .find(list => OriginFillDom.isVisible(list) && list.querySelector('[role="option"]')) || null;
-    }, { timeout: 1500 });
-    if (!listbox) return { success: false, note: 'The list did not open', debug: OriginFillDom.sketch(trigger.parentElement, 3) };
-
-    const options = Array.from(listbox.querySelectorAll('[role="option"]'))
-      .filter(o => o.getAttribute('aria-disabled') !== 'true' && OriginFillDom.isVisible(o))
-      .map(el => ({ el, text: optionText(el) }))
-      .filter(o => o.text);
-    const match = OriginFillFuzzyMatch.pickOption(options, candidates.map(String), { fieldType: field.fieldType }) ||
-      (allowOther ? OriginFillFuzzyMatch.pickOtherOption(options) : null);
-    if (!match) {
-      OriginFillDom.pressKey(trigger, 'Escape');
-      return { success: false, note: `No option matches "${candidates[0]}" (e.g. ${options.slice(0, 3).map(o => o.text).join(', ')})` };
-    }
-
-    OriginFillDom.scrollIntoView(match.el);
-    OriginFillDom.click(match.el);
-    const ok = await OriginFillDom.waitFor(() => shows(match.text), { timeout: 1500 });
-    if (!ok) return { success: false, note: `Could not select "${match.text}"` };
-    if (match.confidence === 'other') return { success: true, usedOther: true, note: `"${candidates[0]}" isn't in the list — chose "${match.text}"` };
-    return { success: true, note: match.confidence === 'exact' ? '' : `Selected "${match.text}"` };
-  }
-
-  // ─── Searchable lists (Select2, Chosen) ────────────────────────
-
-  const WIDGET = Object.freeze({
-    container: '.select2-container, .select2, .chosen-container, .selectize-control, .ts-wrapper',
-    // What to press to open the list
-    opener: '.select2-selection, .select2-choice, .select2-choices, .chosen-single, .chosen-choices',
-    // The search box of the open list (Select2 4 / Select2 3 / Chosen)
-    search: '.select2-container--open .select2-search__field, .select2-drop-active .select2-input, .chosen-with-drop .chosen-search input, .chosen-with-drop .chosen-search-input',
-    // Results that can be picked
-    result: '.select2-container--open .select2-results__option[aria-selected], .select2-drop-active .select2-result-selectable, .chosen-with-drop .chosen-results li.active-result',
-    // "Searching…" and "No results found"
-    busy: '.select2-container--open .loading-results, .select2-drop-active .select2-searching',
-    empty: '.select2-container--open .select2-results__message, .select2-drop-active .select2-no-results, .chosen-with-drop .chosen-results li.no-results',
-    // What the closed list shows as its value
-    shown: '.select2-selection__rendered, .select2-chosen, .chosen-single span',
-    highlighted: '.select2-results__option--highlighted, .select2-highlighted, .highlighted'
-  });
-
-  /**
-   * Whether a Select2 / Chosen list fetches its options as you type: the <select> holds no
-   * more than a placeholder and the current value, or names its data source.
-   */
-  function loadsOptionsAsYouType(select) {
-    if (select.matches('[data-ajax--url], [data-ajax-url], [data-url], [data-source], [data-remote]')) return true;
-    return Array.from(select.options).filter(o => o.value !== '' && !o.disabled).length <= 1;
-  }
-
-  /**
-   * Fill a Select2 / Chosen list through its own search box: open it, type the answer and
-   * pick the matching result (or "Other" / "Not listed" for a college the list lacks).
-   * @param {Object} field - Its element is the <select> (or hidden input) holding the value
-   * @param {HTMLElement} widget - The list's visible box
-   * @param {string[]} candidates
-   * @returns {Promise<{ success: boolean, note: string, usedOther?: boolean, debug?: string }>}
-   */
-  async function fillWidgetList(field, widget, candidates, { allowOther = false } = {}) {
-    const holder = field.element;
-    const before = holder.value;
-    const took = (text) => (!!holder.value && holder.value !== before) ||
-      OriginFillFuzzyMatch.isSameText(widgetValue(widget), text);
-
-    let results = [];
-    let match = null;
-    for (const term of searchTerms(field.fieldType, candidates)) {
-      results = await searchWidget(widget, term, candidates, field.fieldType);
-      if (results === null) return { success: false, note: 'The list did not open', debug: OriginFillDom.sketch(widget, 3) };
-      match = OriginFillFuzzyMatch.pickOption(results, candidates, { fieldType: field.fieldType });
-      if (match) break;
-    }
-    if (!match && allowOther) {
-      match = OriginFillFuzzyMatch.pickOtherOption(results);
-      for (const term of ['Other', 'Not Listed']) {
-        if (match) break;
-        results = (await searchWidget(widget, term, [term])) || [];
-        match = OriginFillFuzzyMatch.pickOtherOption(results);
-      }
-    }
-    if (!match) {
-      const sample = results.slice(0, 3).map(o => o.text).join(', ');
-      closeWidget(widget);
-      return { success: false, note: `No option matches "${candidates[0]}"${sample ? ` (e.g. ${sample})` : ''}` };
-    }
-
-    OriginFillDom.scrollIntoView(match.el);
-    OriginFillDom.click(match.el); // Select2 and Chosen pick on mouseup
-    let ok = await OriginFillDom.waitFor(() => took(match.text), { timeout: 1500 });
-    if (!ok && match.el.isConnected && match.el.matches(WIDGET.highlighted)) {
-      // Enter picks the highlighted result
-      const search = openSearchBox(widget);
-      if (search) {
-        OriginFillDom.pressKey(search, 'Enter');
-        ok = await OriginFillDom.waitFor(() => took(match.text), { timeout: 1000 });
-      }
-    }
-    closeWidget(widget);
-
-    if (!ok) return { success: false, note: `Could not select "${match.text}"`, debug: OriginFillDom.sketch(widget, 3) };
-    if (match.confidence === 'other') {
-      return { success: true, usedOther: true, note: `"${candidates[0]}" isn't in the list — chose "${match.text}"` };
-    }
-    return { success: true, note: match.confidence === 'exact' ? '' : `Selected "${match.text}"` };
-  }
-
-  /**
-   * What to type into a list's search box, best first: country lists search full names ("USA"
-   * finds nothing), and a college is also tried by its distinctive word ("Vaageshwari") in
-   * case the list spells the rest differently.
-   * @returns {string[]} At most three searches
-   */
-  function searchTerms(fieldType, candidates) {
-    const terms = fieldType === 'country' ? candidates.filter(c => c.length > 3) : [candidates[0], candidates[1]];
-    const distinctive = OriginFillFuzzyMatch.distinctiveWord(candidates[0], fieldType);
-    if (distinctive && distinctive !== candidates[0]) terms.push(distinctive);
-    return [...new Set(terms.filter(Boolean))].slice(0, 3);
-  }
-
-  /**
-   * Open a Select2 / Chosen list if needed, type a search and wait for its results. The list
-   * shows the last search's results until the new ones arrive, so those only count when they
-   * already hold a match.
-   * @returns {Promise<Array<{el: HTMLElement, text: string}>|null>} null when it didn't open
-   */
-  async function searchWidget(widget, term, candidates, fieldType) {
-    let search = openSearchBox(widget);
-    if (!search) {
-      const opener = widget.querySelector(WIDGET.opener) || widget;
-      OriginFillDom.scrollIntoView(opener);
-      OriginFillDom.click(opener); // Opens on mousedown
-      search = await OriginFillDom.waitFor(() => openSearchBox(widget), { timeout: 1500 });
-    }
-    if (!search) return null;
-
-    const previous = widgetResults().map(o => o.text).join('|');
-    OriginFillDom.focus(search);
-    OriginFillDom.setNativeValue(search, term);
-    search.dispatchEvent(new InputEvent('input', { bubbles: true, data: term, inputType: 'insertText' }));
-    search.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: term.slice(-1) })); // Chosen searches on keyup
-
-    let last = null;
-    let emptyChecks = 0;
-    const results = await OriginFillDom.waitFor(() => {
-      if (visible(WIDGET.busy)) return null;
-      const options = widgetResults();
-      if (options.length === 0) {
-        emptyChecks = visible(WIDGET.empty) ? emptyChecks + 1 : 0;
-        return emptyChecks >= 2 ? 'empty' : null;
-      }
-      const signature = options.map(o => o.text).join('|');
-      const stable = signature === last;
-      last = signature;
-      if (!stable) return null;
-      if (signature === previous && !OriginFillFuzzyMatch.pickOption(options, candidates, { fieldType })) return null;
-      return options;
-    }, { timeout: OriginFillTiming.SEARCH_TIMEOUT, interval: 150 });
-
-    if (results === 'empty') return [];
-    return results || widgetResults();
-  }
-
-  function visible(selector) {
-    return Array.from(document.querySelectorAll(selector)).some(el => OriginFillDom.isVisible(el));
-  }
-
-  function openSearchBox(widget) {
-    // Multi-selects keep their search box inside the box itself
-    const inline = widget.querySelector('.select2-search--inline .select2-search__field, .select2-search-field input, .chosen-choices input');
-    if (inline && widget.matches('.select2-container--open, .select2-container-active, .chosen-with-drop')) return inline;
-    return Array.from(document.querySelectorAll(WIDGET.search)).find(el => OriginFillDom.isVisible(el)) || null;
-  }
-
-  function widgetResults() {
-    return Array.from(document.querySelectorAll(WIDGET.result))
-      .filter(el => OriginFillDom.isVisible(el) && el.getAttribute('aria-disabled') !== 'true' && !el.matches('.loading-results, .select2-results__message'))
-      .map(el => ({ el, text: OriginFillDom.cleanLabel(OriginFillDom.getText(el)) }))
-      .filter(o => o.text);
-  }
-
-  function widgetValue(widget) {
-    const shown = widget.querySelector(WIDGET.shown);
-    return shown ? OriginFillDom.cleanLabel(shown.getAttribute('title') || OriginFillDom.getText(shown)) : '';
-  }
-
-  function closeWidget(widget) {
-    const search = openSearchBox(widget);
-    if (search) OriginFillDom.pressKey(search, 'Escape');
-  }
-
-  // ─── Type-ahead boxes ──────────────────────────────────────────
-
-  // Suggestions of ARIA comboboxes and the common type-ahead libraries (typeahead.js,
-  // jQuery UI, Google Places, Bootstrap typeahead, autoComplete.js, Awesomplete)
-  const SUGGESTION = '[role="option"], .tt-suggestion, .ui-menu-item, .pac-item, .autocomplete-suggestion, ul.typeahead li, .awesomplete li';
-
-  async function fillCombobox(field, value, { allowOther = false } = {}) {
-    const input = field.element;
-    const candidates = OriginFillFieldMapper.getValueAliases(field.fieldType, Array.isArray(value) ? value[0] : value);
-
-    const typeAndList = async (text) => {
-      OriginFillDom.scrollIntoView(input);
-      OriginFillDom.focus(input);
-      OriginFillDom.click(input);
-      OriginFillDom.setNativeValue(input, text);
-      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-
-      const listId = input.getAttribute('aria-controls') || input.getAttribute('aria-owns');
-      return OriginFillDom.waitFor(() => {
-        const scope = (listId && document.getElementById(listId)) || document;
-        const found = Array.from(scope.querySelectorAll(SUGGESTION))
-          .filter(o => OriginFillDom.isVisible(o))
-          .map(el => ({ el, text: OriginFillDom.cleanLabel(OriginFillDom.getText(el)) }))
-          .filter(o => o.text);
-        return found.length ? found : null;
-      }, { timeout: 4000 });
-    };
-
-    let options = await typeAndList(candidates[0]);
-    if (!options && !allowOther) {
-      // Free-text combobox: keep what we typed
-      OriginFillDom.blur(input);
-      return input.value ? { success: true, note: 'Typed — no suggestions appeared' } : { success: false, note: 'No suggestions' };
-    }
-
-    let match = options ? OriginFillFuzzyMatch.pickOption(options, candidates, { fieldType: field.fieldType }) : null;
-    if (!match && allowOther) {
-      // Not in the list: its "Other" / "Not listed" entry, already shown or found by searching
-      match = (options && OriginFillFuzzyMatch.pickOtherOption(options)) || null;
-      // A box that suggested nothing for the real answer gets one look for "Other"
-      for (const search of options ? ['Other', 'Not listed'] : ['Other']) {
-        if (match) break;
-        const found = await typeAndList(search);
-        match = found ? OriginFillFuzzyMatch.pickOtherOption(found) : null;
-      }
-      if (!match && !options) {
-        // Free-text combobox after all: type the real answer
-        OriginFillDom.setNativeValue(input, candidates[0]);
-        input.dispatchEvent(new InputEvent('input', { bubbles: true, data: candidates[0], inputType: 'insertText' }));
-        OriginFillDom.blur(input);
-        return { success: true, note: 'Typed — no suggestions appeared' };
-      }
-    }
-    if (!match) {
-      OriginFillDom.pressKey(input, 'Escape');
-      return { success: false, note: `No option matches "${candidates[0]}"`, debug: OriginFillDom.sketch(field.wrapper || input.parentElement, 3) };
-    }
-
-    OriginFillDom.scrollIntoView(match.el);
-    OriginFillDom.click(match.el);
-    await OriginFillDom.delay(150);
-    OriginFillDom.blur(input);
-    if (match.confidence === 'other') {
-      return { success: true, usedOther: true, note: `"${candidates[0]}" isn't in the list — chose "${match.text}"` };
-    }
-    return { success: true, note: OriginFillFuzzyMatch.isSameText(match.text, candidates[0]) ? '' : `Selected "${match.text}"` };
   }
 
   /**
@@ -861,58 +924,13 @@ var OriginFillGeneric = (() => {
       : { success: false, note: 'File not attached — upload it manually' };
   }
 
-  // ─── Form Structure Analysis ───────────────────────────────────
-
-  /**
-   * Analyze the form structure of a generic portal.
-   * Identifies sections (personal, education, work) by grouping fields.
-   *
-   * @returns {{ sections: Array<{ name: string, fields: HTMLElement[] }>, totalFields: number }}
-   */
-  function analyzeFormStructure() {
-    const forms = document.querySelectorAll('form');
-    const sections = [];
-    let totalFields = 0;
-
-    forms.forEach(form => {
-      // Look for fieldsets or section dividers
-      const fieldsets = form.querySelectorAll('fieldset, [role="group"], .form-section, .form-group');
-
-      if (fieldsets.length > 0) {
-        fieldsets.forEach(fieldset => {
-          const legend = fieldset.querySelector('legend, h2, h3, h4, .section-title');
-          const name = legend ? legend.textContent.trim() : 'Form Section';
-          const fields = fieldset.querySelectorAll('input, select, textarea');
-          totalFields += fields.length;
-
-          sections.push({
-            name,
-            fields: Array.from(fields)
-          });
-        });
-      } else {
-        // No fieldsets — treat entire form as one section
-        const fields = form.querySelectorAll(
-          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
-        );
-        totalFields += fields.length;
-
-        sections.push({
-          name: 'Application Form',
-          fields: Array.from(fields)
-        });
-      }
-    });
-
-    return { sections, totalFields };
-  }
-
   // ─── Public API ─────────────────────────────────────────────────
   return Object.freeze({
     getFields,
     fillField,
     readValue,
+    holds,
     uploadFile,
-    analyzeFormStructure
+    isOutsideForm
   });
 })();

@@ -2,7 +2,8 @@
  * OriginFill — In-Page Autofill Panel
  * A small floating control on application pages: one click fills the current step, shows
  * progress, and lists what still needs your attention (click an item to jump to the field).
- * Rendered in a shadow root so the portal's CSS can't affect it (and it can't affect the portal).
+ * Rendered in a closed shadow root: the page's CSS can't affect it, and the page's scripts can't
+ * read it. Only real clicks and keys count, so a page can't press its buttons either.
  *
  * @license AGPL-3.0
  * @author CharyWorld
@@ -23,8 +24,18 @@ var OriginFillPanel = (() => {
   /** @type {boolean} User closed the panel for this page */
   let _dismissed = false;
 
-  /** @type {Object|null} */
+  /** @type {{ count: number, savedAt: string, timedOut: boolean }|null} */
   let _recovery = null;
+
+  /** @type {number|null} */
+  let _followTimer = null;
+
+  /** @type {{ top: number, bottom: number }|null} The part of a tall embedded frame that is on screen */
+  let _onScreen = null;
+
+  // Set on the element itself, where the page's own styles can't win
+  const HOST_STYLE = 'all: initial !important; display: block !important; position: fixed !important; right: 0 !important; bottom: 0 !important; ' +
+    'width: 0 !important; height: 0 !important; z-index: 2147483646 !important; opacity: 1 !important; visibility: visible !important;';
 
   const STYLES = `
     :host { all: initial; }
@@ -71,7 +82,8 @@ var OriginFillPanel = (() => {
       animation: rise 320ms var(--spring);
       scrollbar-width: thin;
     }
-    .card[hidden], .pill[hidden] { display: none; }
+    .wrap[hidden], .card[hidden], .pill[hidden] { display: none; }
+    #viewport { position: fixed; inset: 0; visibility: hidden; pointer-events: none; }
     .row { display: flex; align-items: center; gap: 8px; }
     .title { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; flex: 1; }
     .muted { color: var(--muted); }
@@ -187,18 +199,27 @@ var OriginFillPanel = (() => {
 
   /**
    * Create the panel (hidden until show() is called).
-   * @param {{ onFill: Function, onCancel: Function, onRestore: Function, onDismissRecovery: Function, onOpenSettings: Function }} handlers
+   * @param {{ onFill: Function, onCancel: Function, onRestore: Function, onDismissRecovery: Function,
+   *   onOpenSettings: Function, onAnswer: Function }} handlers
    */
   function mount(handlers) {
     _handlers = handlers || {};
-    if (_host && _host.isConnected) return;
+    if (_host) {
+      attach();
+      return;
+    }
+
+    // Left by a copy of OriginFill from before it was updated
+    document.querySelectorAll('#originfill-panel-host').forEach(old => old.remove());
 
     _host = document.createElement('div');
     _host.setAttribute('data-originfill-ui', '');
     _host.id = 'originfill-panel-host';
-    _root = _host.attachShadow({ mode: 'open' });
+    _host.style.cssText = HOST_STYLE;
+    _root = _host.attachShadow({ mode: 'closed' });
     _root.innerHTML = `
       <style>${STYLES}</style>
+      <div id="viewport"></div>
       <div class="wrap" role="region" aria-label="OriginFill autofill" hidden>
         <div class="card" id="card" hidden></div>
         <div class="row">
@@ -210,23 +231,45 @@ var OriginFillPanel = (() => {
       </div>
     `;
 
-    $('pill').addEventListener('click', onPillClick);
-    window.addEventListener('scroll', queueReposition, { passive: true, capture: true });
-    window.addEventListener('resize', queueReposition, { passive: true });
-    $('hide').addEventListener('click', () => {
+    onPress($('pill'), onPillClick);
+    onPress($('hide'), () => {
       _dismissed = true;
       hide();
     });
+    window.addEventListener('scroll', queueReposition, { passive: true, capture: true });
+    window.addEventListener('resize', queueReposition, { passive: true });
+    attach();
+  }
 
-    (document.body || document.documentElement).appendChild(_host);
+  /** Put the panel on the page, again if the page threw it out with the rest of its body. */
+  function attach() {
+    if (_host && !_host.isConnected) (document.body || document.documentElement).appendChild(_host);
   }
 
   function unmount() {
     window.removeEventListener('scroll', queueReposition, { capture: true });
     window.removeEventListener('resize', queueReposition);
+    clearInterval(_followTimer);
+    _followTimer = null;
     if (_host) _host.remove();
     _host = null;
     _root = null;
+  }
+
+  /**
+   * Run an action when a person presses a button: not when a script does, and not when the page
+   * has made the panel see-through to get a click meant for something else.
+   */
+  function onPress(button, action) {
+    button.addEventListener('click', (event) => {
+      if (event.isTrusted && isPlainlyVisible()) action();
+    });
+  }
+
+  function isPlainlyVisible() {
+    let opacity = 1;
+    for (let el = _host; el; el = el.parentElement) opacity *= Number(window.getComputedStyle(el).opacity || 1);
+    return opacity > 0.5 && OriginFillDom.isVisible(_host);
   }
 
   function $(id) {
@@ -245,14 +288,37 @@ var OriginFillPanel = (() => {
    */
   function show({ label, text, needsSetup } = {}) {
     if (!_root || _dismissed) return;
-    if (_host && !_host.isConnected) (document.body || document.documentElement).appendChild(_host);
+    attach();
     wrap().hidden = false;
     setIdle({ label, text, needsSetup });
+    followScreen();
     queueReposition();
   }
 
   function hide() {
     if (wrap()) wrap().hidden = true;
+    clearInterval(_followTimer);
+    _followTimer = null;
+  }
+
+  /**
+   * An application embedded in another page often sits in a frame as tall as the form, whose
+   * bottom corner is far off screen. Ask the browser which part can be seen, and stay in it.
+   */
+  function followScreen() {
+    if (window === window.top || _followTimer) return;
+    const look = () => {
+      if (!_root) return;
+      const observer = new IntersectionObserver(([entry]) => {
+        observer.disconnect();
+        const { top, bottom } = entry.intersectionRect;
+        _onScreen = entry.isIntersecting && bottom - top > 60 ? { top, bottom } : null;
+        queueReposition();
+      });
+      observer.observe($('viewport'));
+    };
+    look();
+    _followTimer = setInterval(look, 400);
   }
 
   /**
@@ -277,6 +343,8 @@ var OriginFillPanel = (() => {
       const underPanel = r.right > window.innerWidth - panelWidth;
       if (nearBottom && underPanel) bottom = Math.max(bottom, window.innerHeight - r.top + 12);
     });
+    // In a tall frame, count from the bottom of what is on screen
+    if (_onScreen) bottom = Math.max(bottom, window.innerHeight - Math.min(_onScreen.bottom, window.innerHeight) + 20);
     el.style.bottom = `${Math.min(bottom, window.innerHeight - 80)}px`;
   }
 
@@ -291,7 +359,7 @@ var OriginFillPanel = (() => {
   }
 
   function isVisible() {
-    return !!(wrap() && !wrap().hidden);
+    return !!(wrap() && !wrap().hidden && _host.isConnected);
   }
 
   /** Re-allow the panel after navigation to a new page. */
@@ -299,10 +367,34 @@ var OriginFillPanel = (() => {
     _dismissed = false;
   }
 
-  /** Hide the report/progress card (e.g. when moving to the next application step). */
+  /** Hide the report (e.g. when moving to the next application step). */
   function clearCard() {
+    if (_mode !== 'filling') closeCard();
+  }
+
+  /** Whether the report of a fill is showing. */
+  function hasReport() {
+    return _cardKind === 'report' && !!$('card') && !$('card').hidden;
+  }
+
+  /** @type {'progress'|'report'|'recovery'|''} What the card shows */
+  let _cardKind = '';
+
+  function openCard(kind, html) {
     const card = $('card');
-    if (card && _mode !== 'filling') card.hidden = true;
+    _cardKind = kind;
+    card.innerHTML = html;
+    card.hidden = false;
+    const close = card.querySelector('#close');
+    if (close) onPress(close, closeCard);
+    return card;
+  }
+
+  function closeCard() {
+    const wasReport = _cardKind === 'report';
+    _cardKind = '';
+    if ($('card')) $('card').hidden = true;
+    if (wasReport && _recovery) renderRecovery(); // Kept back while the report was showing
   }
 
   // ─── States ────────────────────────────────────────────────────
@@ -319,19 +411,19 @@ var OriginFillPanel = (() => {
     $('pillIcon').innerHTML = _needsSetup ? '⚙️' : '⚡';
     $('pillText').textContent = _needsSetup ? 'Set up OriginFill' : (text || (label ? `Autofill ${label}` : 'Autofill this page'));
     pill.title = _needsSetup ? 'Add your details once, then fill applications in one click' : 'Fill this page with your OriginFill profile';
-    if (_recovery) renderRecovery();
+    if (_recovery && _cardKind !== 'report') renderRecovery();
   }
 
   function onPillClick() {
     if (_mode === 'filling') {
-      if (_handlers.onCancel) _handlers.onCancel();
+      _handlers.onCancel();
       return;
     }
     if (_needsSetup) {
-      if (_handlers.onOpenSettings) _handlers.onOpenSettings();
+      _handlers.onOpenSettings();
       return;
     }
-    if (_handlers.onFill) _handlers.onFill();
+    _handlers.onFill();
   }
 
   /**
@@ -348,15 +440,20 @@ var OriginFillPanel = (() => {
     $('pillText').textContent = total > 0 ? `Filling ${current}/${total} · Stop` : 'Preparing… · Stop';
     pill.title = 'Stop filling';
 
-    const card = $('card');
     const pct = total > 0 ? Math.round((current / total) * 100) : 5;
-    card.hidden = false;
-    card.innerHTML = `
+    const card = openCard('progress', `
       <div class="row"><div class="title">Filling this page…</div></div>
       <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div style="width:${pct}%"></div></div>
       <div class="muted" id="current"></div>
-    `;
+    `);
     card.querySelector('#current').textContent = fieldName || '';
+  }
+
+  /** Back to the button, after an automatic fill that had nothing to do. */
+  function finish() {
+    _mode = 'idle';
+    closeCard();
+    setIdle();
   }
 
   /**
@@ -366,28 +463,24 @@ var OriginFillPanel = (() => {
    */
   function showReport(report, elements = []) {
     if (!_root) return;
+    _cardKind = 'report';
     setIdle({ label: '' });
     $('pillText').textContent = 'Autofill again';
-
-    const card = $('card');
-    card.hidden = false;
     queueReposition();
 
     if (!report || report.status === 'no_fields') {
-      card.innerHTML = `
+      openCard('report', `
         <div class="row"><div class="title">No fields found</div><button class="icon-btn" id="close" aria-label="Close">✕</button></div>
         <p class="muted">OriginFill couldn't find application fields on this page yet. If the form is still loading, try again in a moment.</p>
-      `;
-      card.querySelector('#close').addEventListener('click', () => { card.hidden = true; });
+      `);
       return;
     }
 
     if ((report.results || []).length === 0) {
-      card.innerHTML = `
+      openCard('report', `
         <div class="row"><div class="title">Nothing filled</div><button class="icon-btn" id="close" aria-label="Close">✕</button></div>
         <p class="muted">OriginFill didn't recognise the fields on this page${report.unrecognizedCount ? ` (${report.unrecognizedCount} looked at)` : ''}. If they're ordinary questions like name or email, please report the site: turn on <b>Debug logging</b> in Settings, try again, and send the [OriginFill] lines from the console.</p>
-      `;
-      card.querySelector('#close').addEventListener('click', () => { card.hidden = true; });
+      `);
       return;
     }
 
@@ -396,7 +489,7 @@ var OriginFillPanel = (() => {
     const skipped = indexed.filter(r => r.status === OriginFillStatus.SKIPPED);
     const filled = report.successCount + report.attentionCount;
 
-    card.innerHTML = `
+    const card = openCard('report', `
       <div class="row">
         <div class="title">${filled > 0 ? `Filled ${filled} field${filled === 1 ? '' : 's'}` : 'Nothing filled'}</div>
         <span class="muted">${escapeHtml(report.elapsedFormatted || '')}</span>
@@ -415,20 +508,19 @@ var OriginFillPanel = (() => {
         ${skipped.some(r => /profile|settings/i.test(r.note || '')) ? '<button class="btn" id="settings">Open Settings</button>' : ''}
         <button class="btn primary" id="done">Done</button>
       </div>
-    `;
+    `);
 
     const lists = card.querySelector('#lists');
     if (review.length) lists.appendChild(renderList('Needs a look', review));
     if (skipped.length) lists.appendChild(renderList('Fill these yourself', skipped));
 
-    card.querySelector('#close').addEventListener('click', () => { card.hidden = true; });
-    card.querySelector('#done').addEventListener('click', () => { card.hidden = true; });
+    onPress(card.querySelector('#done'), closeCard);
     const copy = card.querySelector('#copyDetails');
-    if (copy) copy.addEventListener('click', () => copyDetails(report, indexed, copy));
+    if (copy) onPress(copy, () => copyDetails(report, indexed, copy));
     const settings = card.querySelector('#settings');
     if (settings) {
       const section = skipped.some(r => /common questions/i.test(r.note || '')) ? 'answers' : 'personal';
-      settings.addEventListener('click', () => _handlers.onOpenSettings && _handlers.onOpenSettings(section));
+      onPress(settings, () => _handlers.onOpenSettings(section));
     }
   }
 
@@ -455,7 +547,7 @@ var OriginFillPanel = (() => {
         ? (answerable ? 'Answer once here — OriginFill remembers it:' : 'Answered by the question above')
         : (r.note || '');
       btn.title = r.element ? 'Show this field' : '';
-      btn.addEventListener('click', () => highlight(r.element));
+      onPress(btn, () => highlight(r.element));
       li.appendChild(btn);
       if (answerable) li.appendChild(answerChips(r, rows));
       ul.appendChild(li);
@@ -497,7 +589,7 @@ var OriginFillPanel = (() => {
         chip.type = 'button';
         chip.className = 'chip';
         chip.textContent = choice;
-        chip.addEventListener('click', () => send(choice));
+        onPress(chip, () => send(choice));
         box.appendChild(chip);
       });
     } else {
@@ -510,11 +602,11 @@ var OriginFillPanel = (() => {
       save.className = 'chip primary';
       save.textContent = 'Save';
       const submit = () => { if (input.value.trim()) send(input.value.trim()); };
-      save.addEventListener('click', submit);
+      onPress(save, submit);
       // Keep typing inside the panel: some sites react to keys anywhere on the page
-      ['keydown', 'keypress', 'keyup'].forEach(type => input.addEventListener(type, (e) => {
+      ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change', 'paste'].forEach(type => input.addEventListener(type, (e) => {
         e.stopPropagation();
-        if (type === 'keydown' && e.key === 'Enter') submit();
+        if (type === 'keydown' && e.key === 'Enter' && e.isTrusted) submit();
       }));
       box.append(input, save);
     }
@@ -569,8 +661,8 @@ var OriginFillPanel = (() => {
   // ─── Session Recovery ──────────────────────────────────────────
 
   /**
-   * Offer to restore fields saved before a session timeout.
-   * @param {Object} recovery - From OriginFillSessionGuard.checkRecoveryAvailable()
+   * Offer to put back answers that are missing from the page.
+   * @param {{ count: number, savedAt: string, timedOut: boolean }} recovery
    */
   function showRecovery(recovery) {
     _recovery = recovery;
@@ -579,34 +671,47 @@ var OriginFillPanel = (() => {
 
   function hideRecovery() {
     _recovery = null;
-    const card = $('card');
-    if (card && card.dataset.kind === 'recovery') card.hidden = true;
+    if (_cardKind === 'recovery') closeCard();
   }
 
   function renderRecovery() {
-    const card = $('card');
-    if (!card || !_recovery || _mode === 'filling') return;
-    const count = _recovery.restorableCount || Object.keys(_recovery.savedFields || {}).length;
-    card.dataset.kind = 'recovery';
-    card.hidden = false;
-    card.innerHTML = `
+    if (!_root || !_recovery || _mode === 'filling' || hasReport()) return;
+    const { count, savedAt, timedOut } = _recovery;
+    const card = openCard('recovery', `
       <div class="row"><div class="title">Restore your answers?</div></div>
-      <p class="muted" style="margin:6px 0 0">OriginFill saved ${count} field${count === 1 ? '' : 's'} you entered on this page ${escapeHtml(timeAgo(_recovery.savedAt))}${_recovery.timedOut ? ', before your session expired' : ''}.</p>
+      <p class="muted" style="margin:6px 0 0">OriginFill saved ${count} answer${count === 1 ? '' : 's'} you entered on this page ${escapeHtml(timeAgo(savedAt))}${timedOut ? ', before your session expired' : ''}.</p>
       <div class="actions">
         <button class="btn" id="dismiss">Dismiss</button>
         <button class="btn primary" id="restore">Restore</button>
       </div>
-    `;
-    card.querySelector('#restore').addEventListener('click', () => {
-      card.hidden = true;
-      _recovery = null;
-      if (_handlers.onRestore) _handlers.onRestore();
+    `);
+    onPress(card.querySelector('#restore'), () => {
+      hideRecovery();
+      _handlers.onRestore();
     });
-    card.querySelector('#dismiss').addEventListener('click', () => {
-      card.hidden = true;
-      _recovery = null;
-      if (_handlers.onDismissRecovery) _handlers.onDismissRecovery();
+    onPress(card.querySelector('#dismiss'), () => {
+      hideRecovery();
+      _handlers.onDismissRecovery();
     });
+  }
+
+  /**
+   * Say why nothing can be filled.
+   * @param {string} title
+   * @param {string} text
+   * @param {{ section?: string }} [options] - The part of Settings where it can be put right
+   */
+  function showProblem(title, text, { section } = {}) {
+    if (!_root) return;
+    const card = openCard('report', `
+      <div class="row"><div class="title"></div><button class="icon-btn" id="close" aria-label="Close">✕</button></div>
+      <p class="muted" id="text"></p>
+      ${section ? '<div class="actions"><button class="btn primary" id="settings">Open Settings</button></div>' : ''}
+    `);
+    card.querySelector('.title').textContent = title;
+    card.querySelector('#text').textContent = text;
+    if (section) onPress(card.querySelector('#settings'), () => _handlers.onOpenSettings(section));
+    queueReposition();
   }
 
   // ─── Utility ───────────────────────────────────────────────────
@@ -632,10 +737,13 @@ var OriginFillPanel = (() => {
     isVisible,
     resetDismissal,
     clearCard,
+    hasReport,
+    finish,
     showProgress,
     showReport,
     showRecovery,
     hideRecovery,
+    showProblem,
     highlight
   });
 })();

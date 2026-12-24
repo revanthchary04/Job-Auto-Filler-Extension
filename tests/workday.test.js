@@ -228,6 +228,26 @@ describe('OriginFillWorkday', () => {
     });
   });
 
+  describe('getFields — pages with several uploads', () => {
+    const upload = (title) => `<div data-automation-id="${title.replace(/\W/g, '')}Section" role="group"><h4>${title}</h4>
+      <div data-automation-id="file-upload-drop-zone"><input type="file" data-automation-id="file-upload-input-ref"></div></div>`;
+    const resumes = (...titles) => {
+      document.body.innerHTML = `<div data-automation-id="applyFlowPage">${titles.map(upload).join('')}</div>`;
+      return OriginFillWorkday.getFields().filter(f => f.fieldType === 'resume');
+    };
+
+    it('takes the résumé box, wherever it is', () => {
+      const found = resumes('Right to Work Documents', 'Resume/CV', 'Certificates');
+      expect(found).toHaveLength(1);
+      expect(found[0].element).toBe(document.querySelectorAll('input[type="file"]')[1]);
+    });
+
+    it('uploads nothing when no box is for the résumé', () => {
+      expect(resumes('Right to Work Documents', 'Certificates')).toEqual([]);
+      expect(resumes('Upload a copy of your passport')).toEqual([]);
+    });
+  });
+
   describe('entry positions', () => {
     it('uses page order, not Workday\'s internal entry counters', () => {
       document.body.innerHTML = `
@@ -382,41 +402,6 @@ describe('OriginFillWorkday', () => {
       expect(OriginFillWorkday.nationalPhone('+1 (555) 123-4567', { personal: { phoneCountryCode: '+1' } })).toBe('(555) 123-4567');
       expect(OriginFillWorkday.nationalPhone('+91 98765 43210', {})).toBe('98765 43210');
       expect(OriginFillWorkday.nationalPhone('555-123-4567', {})).toBe('555-123-4567');
-    });
-  });
-
-  describe('normalizeDate', () => {
-    it('should format YYYY-MM-DD to MM/DD/YYYY for generic inputs', () => {
-      const input = document.createElement('input');
-      expect(OriginFillWorkday.normalizeDate('2024-06-15', input)).toBe('06/15/2024');
-    });
-
-    it('should format correctly for type="date" inputs', () => {
-      const input = document.createElement('input');
-      input.type = 'date';
-      expect(OriginFillWorkday.normalizeDate('06/15/2024', input)).toBe('2024-06-15');
-    });
-
-    it('should handle month-only dates (YYYY-MM)', () => {
-      const input = document.createElement('input');
-      expect(OriginFillWorkday.normalizeDate('2024-06', input)).toBe('06/2024');
-    });
-
-    it('should format correctly for type="month" inputs', () => {
-      const input = document.createElement('input');
-      input.type = 'month';
-      expect(OriginFillWorkday.normalizeDate('06/15/2024', input)).toBe('2024-06');
-    });
-
-    it('should handle text-based dates', () => {
-      const input = document.createElement('input');
-      expect(OriginFillWorkday.normalizeDate('June 2024', input)).toBe('06/2024');
-      expect(OriginFillWorkday.normalizeDate('Jun 2024', input)).toBe('06/2024');
-    });
-
-    it('should return original if unparseable', () => {
-      const input = document.createElement('input');
-      expect(OriginFillWorkday.normalizeDate('unknown', input)).toBe('unknown');
     });
   });
 });

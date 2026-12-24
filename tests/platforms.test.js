@@ -166,7 +166,19 @@ describe('Every-website sniffer', () => {
 
   it('asks for OriginFill on a job application form', () => {
     const sent = sniff('<form><input name="first_name"><input type="email" name="email"><input type="tel"><input type="file" name="resume"></form>', 'Apply — Acme Careers');
-    expect(sent).toEqual([{ type: 'INJECT_RUNTIME', data: { fromSniffer: true } }]);
+    expect(sent).toEqual([{ type: 'INJECT_RUNTIME' }]);
+  });
+
+  it('reads the text next to the boxes when their names say nothing', () => {
+    const box = (text, type = 'text') => `<div><span>${text}</span><div><input type="${type}" name="q${text.length}"></div></div>`;
+    expect(sniff(`<form>${box('Full name')}${box('Email address')}${box('Phone')}${box('City')}</form>`, 'Join us — current openings')).toHaveLength(1);
+    expect(sniff('<form><label>Full name <input></label><label>E-mail <input></label><label>Mobile <input></label></form>', 'Careers')).toHaveLength(1);
+  });
+
+  it('leaves a page alone where OriginFill is running', () => {
+    window.__originfillSummary = () => ({});
+    expect(sniff('<form><input name="first_name"><input type="email"><input type="file" name="resume"></form>', 'Apply')).toEqual([]);
+    delete window.__originfillSummary;
   });
 
   it('stays quiet on a newsletter or search box', () => {

@@ -62,7 +62,18 @@
         <div>
           <strong>Welcome to OriginFill — let's set you up (about 5 minutes)</strong>
           <p>Fill in <b>Personal Info</b>, add your <b>Work Experience</b> and <b>Education</b>, and upload your <b>Resume</b>. Click Save in each section.
-          Then open any Workday application and press the <b>⚡ Autofill</b> button at the bottom-right of the page — once per step.</p>
+          Then open a job application (Workday, Greenhouse, Lever and many more) and press the <b>⚡ Autofill</b> button at the bottom-right of the page — once per step.</p>
+        </div>
+      </div>
+
+      <div class="settings__info-box settings__welcome settings__update" id="unreadableBanner" role="alert" hidden>
+        <span class="settings__info-icon">🔑</span>
+        <div>
+          <strong>Your saved profiles can't be opened</strong>
+          <p>They're still stored, but the key that opens them is missing or has changed. That can happen when browser data was partly cleared or restored.
+          Import a backup if you have one, or start with a new profile. Neither deletes the old data.</p>
+          <button class="settings__btn settings__btn--primary" id="unreadableImportBtn" type="button">Import a backup</button>
+          <button class="settings__btn settings__btn--secondary" id="startFreshBtn" type="button">Start with a new profile</button>
         </div>
       </div>
 
@@ -97,10 +108,14 @@
         <p class="settings__section-desc">Your basic contact information used in job applications.</p>
 
         <div class="settings__form">
-          <div class="settings__row settings__row--2col">
+          <div class="settings__row settings__row--3col">
             <div class="settings__field">
               <label class="settings__label" for="personalFirstName">First Name</label>
               <input class="settings__input" type="text" id="personalFirstName" placeholder="John" autocomplete="given-name">
+            </div>
+            <div class="settings__field">
+              <label class="settings__label" for="personalMiddleName">Middle Name <span class="settings__label-hint">(optional)</span></label>
+              <input class="settings__input" type="text" id="personalMiddleName" autocomplete="additional-name">
             </div>
             <div class="settings__field">
               <label class="settings__label" for="personalLastName">Last Name</label>
@@ -108,9 +123,27 @@
             </div>
           </div>
 
-          <div class="settings__field">
-            <label class="settings__label" for="personalFullName">Full Name <span class="settings__label-hint">(auto-generated if blank)</span></label>
-            <input class="settings__input" type="text" id="personalFullName" placeholder="John Doe" autocomplete="name">
+          <div class="settings__row settings__row--3col">
+            <div class="settings__field">
+              <label class="settings__label" for="personalFullName">Full Name <span class="settings__label-hint">(if written differently)</span></label>
+              <input class="settings__input" type="text" id="personalFullName" autocomplete="name">
+            </div>
+            <div class="settings__field">
+              <label class="settings__label" for="personalPreferredName">Preferred Name <span class="settings__label-hint">(optional)</span></label>
+              <input class="settings__input" type="text" id="personalPreferredName" autocomplete="nickname">
+            </div>
+            <div class="settings__field">
+              <label class="settings__label" for="personalPrefix">Title <span class="settings__label-hint">(optional)</span></label>
+              <select class="settings__select" id="personalPrefix">
+                <option value="">Not set</option>
+                <option value="Mr">Mr</option>
+                <option value="Ms">Ms</option>
+                <option value="Mrs">Mrs</option>
+                <option value="Miss">Miss</option>
+                <option value="Mx">Mx</option>
+                <option value="Dr">Dr</option>
+              </select>
+            </div>
           </div>
 
           <div class="settings__row settings__row--2col">
@@ -167,7 +200,8 @@
 
           <div class="settings__field">
             <label class="settings__label" for="personalCountry">Country</label>
-            <input class="settings__input" type="text" id="personalCountry" placeholder="United States" autocomplete="country-name">
+            <input class="settings__input" type="text" id="personalCountry" placeholder="United States" autocomplete="country-name" list="countryOptions">
+            <datalist id="countryOptions"></datalist>
           </div>
 
           <div class="settings__divider"></div>
@@ -186,7 +220,6 @@
           <div class="settings__field">
             <label class="settings__label" for="personalWebsites">Portfolios / Websites <span class="settings__label-hint">(one per line)</span></label>
             <textarea class="settings__textarea" id="personalWebsites" rows="2" placeholder="https://johndoe.dev&#10;https://blog.johndoe.dev"></textarea>
-            <input type="hidden" id="personalPortfolio">
           </div>
         </div>
 
@@ -274,11 +307,11 @@
 
       <!-- ─── SECTION: Skills & Extras ───────────────── -->
       <section class="settings__section" id="section-skills" hidden>
-        <h2 class="settings__section-title">Skills & Extras</h2>
+        <h2 class="settings__section-title">Skills &amp; Extras</h2>
 
         <div class="settings__form">
           <div class="settings__field">
-            <label class="settings__label" for="skillsInput">Skills <span class="settings__label-hint">(comma separated)</span></label>
+            <label class="settings__label" for="skillsInput">Skills <span class="settings__label-hint">(separated by commas or on lines of their own)</span></label>
             <textarea class="settings__textarea" id="skillsInput" rows="3" placeholder="JavaScript, React, Node.js, Python, AWS..."></textarea>
           </div>
 
@@ -302,7 +335,7 @@
       <!-- ─── SECTION: Application Answers ───────────── -->
       <section class="settings__section" id="section-answers" hidden>
         <h2 class="settings__section-title">Application Answers</h2>
-        <p class="settings__section-desc">Answer the questions applications keep asking — once. OriginFill only answers what you've set here; anything left on "Not set" stays for you to answer.</p>
+        <p class="settings__section-desc">Answer the questions applications keep asking — once. OriginFill only answers what you've set here or what your profile already says (shown as "Auto"); anything on "Not set" stays for you to answer.</p>
 
         <div class="settings__form">
           <div class="settings__row settings__row--2col">
@@ -366,19 +399,8 @@
           <div class="settings__toggle-group">
             <div class="settings__toggle-row">
               <div>
-                <span class="settings__toggle-label">Auto-detect portals</span>
-                <span class="settings__toggle-desc">Automatically detect job portals when pages load</span>
-              </div>
-              <label class="settings__switch" for="toggleAutoDetect">
-                <input type="checkbox" id="toggleAutoDetect" checked>
-                <span class="settings__switch-slider"></span>
-              </label>
-            </div>
-
-            <div class="settings__toggle-row">
-              <div>
                 <span class="settings__toggle-label">Auto-fill each new page</span>
-                <span class="settings__toggle-desc">Fill every application step as soon as it opens (you still review and submit)</span>
+                <span class="settings__toggle-desc">Fill the empty boxes of every application step when you open it. What you or the site already filled in stays, and you still review and submit</span>
               </div>
               <label class="settings__switch" for="toggleAutoFill">
                 <input type="checkbox" id="toggleAutoFill">
@@ -411,7 +433,7 @@
             <div class="settings__toggle-row">
               <div>
                 <span class="settings__toggle-label">Replace values already in a field</span>
-                <span class="settings__toggle-desc">Off: fields that already have a value (e.g. from Workday's résumé parsing) are left alone</span>
+                <span class="settings__toggle-desc">When you click ⚡ Autofill. Off: fields that already have a value (e.g. from Workday's résumé parsing) are left alone</span>
               </div>
               <label class="settings__switch" for="toggleOverwrite">
                 <input type="checkbox" id="toggleOverwrite" checked>
@@ -422,7 +444,7 @@
             <div class="settings__toggle-row">
               <div>
                 <span class="settings__toggle-label">Show notifications</span>
-                <span class="settings__toggle-desc">Browser notifications for session timeouts and fill status</span>
+                <span class="settings__toggle-desc">Tell you when a site has signed you out in the middle of an application</span>
               </div>
               <label class="settings__switch" for="toggleNotifications">
                 <input type="checkbox" id="toggleNotifications" checked>
@@ -433,7 +455,7 @@
             <div class="settings__toggle-row">
               <div>
                 <span class="settings__toggle-label">Session recovery</span>
-                <span class="settings__toggle-desc">Save what you type (never passwords) so it can be restored after a session timeout</span>
+                <span class="settings__toggle-desc">Keep what you type (never passwords, card or ID numbers) for up to a day, so it can be put back after a session timeout. Turning this off deletes what was kept</span>
               </div>
               <label class="settings__switch" for="toggleRecovery">
                 <input type="checkbox" id="toggleRecovery" checked>
@@ -489,13 +511,13 @@
 
       <!-- ─── SECTION: Privacy & Data ────────────────── -->
       <section class="settings__section" id="section-privacy" hidden>
-        <h2 class="settings__section-title">Privacy & Data</h2>
+        <h2 class="settings__section-title">Privacy &amp; Data</h2>
 
         <div class="settings__info-box settings__info-box--success">
           <span class="settings__info-icon">🔒</span>
           <div>
-            <strong>Your data is encrypted</strong>
-            <p>All profile data is encrypted with AES-256-GCM and stored locally in your browser. No data is ever sent to external servers.</p>
+            <strong>Your data stays in this browser</strong>
+            <p>OriginFill has no server and sends nothing anywhere: your details only go into the forms you fill. Profiles and answers are stored encrypted (AES-256-GCM), résumé files as they are. The key is in the same browser, so anyone who can use this browser can use OriginFill too.</p>
           </div>
         </div>
 
@@ -504,7 +526,7 @@
             <div class="settings__data-action">
               <div>
                 <strong>Export Data</strong>
-                <p>Download all your profiles and settings as a JSON file.</p>
+                <p>Download your profiles, answers, résumés and settings as a JSON file. The file isn't encrypted, so keep it somewhere safe.</p>
               </div>
               <button class="settings__btn settings__btn--secondary" id="exportDataBtn">Export JSON</button>
             </div>
@@ -512,7 +534,7 @@
             <div class="settings__data-action">
               <div>
                 <strong>Import Data</strong>
-                <p>Restore from a previously exported JSON file.</p>
+                <p>Replace everything here with a file you exported before.</p>
               </div>
               <input type="file" id="importFileInput" accept=".json" hidden>
               <button class="settings__btn settings__btn--secondary" id="importDataBtn">Import JSON</button>
@@ -523,7 +545,7 @@
             <div class="settings__data-action settings__data-action--danger">
               <div>
                 <strong>Clear All Data</strong>
-                <p>Permanently delete all profiles, settings, and saved data. This cannot be undone.</p>
+                <p>Permanently delete all profiles, answers, résumés and settings. This cannot be undone.</p>
               </div>
               <button class="settings__btn settings__btn--danger" id="clearDataBtn">Clear All Data</button>
             </div>
@@ -571,19 +593,19 @@
   </div>
 
   <!-- Confirmation Dialog -->
-  <dialog class="settings__dialog" id="confirmDialog">
-    <div class="settings__dialog-content">
-      <h3 class="settings__dialog-title" id="dialogTitle">Confirm</h3>
-      <p class="settings__dialog-text" id="dialogText">Are you sure?</p>
+  <dialog class="settings__dialog" id="confirmDialog" aria-labelledby="dialogTitle" aria-describedby="dialogText">
+    <form class="settings__dialog-content" method="dialog">
+      <h3 class="settings__dialog-title" id="dialogTitle"></h3>
+      <p class="settings__dialog-text" id="dialogText"></p>
       <div class="settings__dialog-actions">
-        <button class="settings__btn settings__btn--ghost" id="dialogCancelBtn">Cancel</button>
-        <button class="settings__btn settings__btn--danger" id="dialogConfirmBtn">Confirm</button>
+        <button class="settings__btn settings__btn--ghost" id="dialogCancelBtn" value="cancel">Cancel</button>
+        <button class="settings__btn settings__btn--danger" id="dialogConfirmBtn" value="confirm"></button>
       </div>
-    </div>
+    </form>
   </dialog>
 
   <!-- Toast Notification -->
-  <div class="settings__toast" id="toast" hidden>
+  <div class="settings__toast" id="toast" role="status" hidden>
     <span class="settings__toast-icon" id="toastIcon">✅</span>
     <span class="settings__toast-text" id="toastText">Saved</span>
   </div>
@@ -591,6 +613,7 @@
   <script src="../utils/constants.js"></script>
   <script src="../utils/logger.js"></script>
   <script src="../utils/fuzzy-match.js"></script>
+  <script src="../utils/questions.js"></script>
   <script src="../utils/field-mapper.js"></script>
   <script src="../utils/faq.js"></script>
   <script src="../storage/encryption.js"></script>

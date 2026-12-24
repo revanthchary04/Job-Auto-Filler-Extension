@@ -1,14 +1,8 @@
 /**
  * OriginFill — Content Script Entry Point
- * Initializes portal detection, observer, session guard, the in-page panel and message handlers.
- * This file runs after all other content scripts are loaded (document_idle).
- *
- * Initialization order:
- *   1. Register message + storage listeners (so PING works even if something below fails)
- *   2. Detect portal
- *   3. Load settings and the active profile
- *   4. Start observer, session guard and in-page panel
- *   5. Offer session recovery if the page lost data
+ * Runs after all other content scripts: finds out what the page is, loads settings and the
+ * active profile, and connects the page watcher, the session guard, the in-page panel and the
+ * messages from the popup.
  *
  * @license AGPL-3.0
  * @author CharyWorld
@@ -17,142 +11,156 @@
 (function OriginFillContentInit() {
   'use strict';
 
-  // Prevent double initialization. The background sets a fresh boot token when it re-injects
-  // into a tab whose earlier copy was orphaned by an extension update; that copy is shut down.
-  const bootToken = window.__originfillBootToken || 'manifest';
-  if (window.__originfillInitToken === bootToken) {
-    return;
-  }
-  if (typeof window.__originfillTeardown === 'function') {
-    try { window.__originfillTeardown(); } catch (e) { /* previous copy already gone */ }
-  }
-  window.__originfillInitToken = bootToken;
+  // ─── One Copy per Page ─────────────────────────────────────────
 
-  // ─── Startup Health Check ──────────────────────────────────────
-  const missing = [];
-  if (typeof OriginFillDom === 'undefined') missing.push('OriginFillDom');
-  if (typeof OriginFillDetector === 'undefined') missing.push('OriginFillDetector');
-  if (typeof OriginFillFiller === 'undefined') missing.push('OriginFillFiller');
-  if (typeof OriginFillWorkday === 'undefined') missing.push('OriginFillWorkday');
-  if (typeof OriginFillGeneric === 'undefined') missing.push('OriginFillGeneric');
-  if (typeof OriginFillPanel === 'undefined') missing.push('OriginFillPanel');
-  if (missing.length > 0) {
-    console.error(`[OriginFill][Init] Missing dependenc${missing.length > 1 ? 'ies' : 'y'}: ${missing.join(', ')}`);
-    return;
-  }
+  // Already running here: the popup can start it before Chrome gets round to it
+  if (window.__originfillSummary) return;
+  // A copy from before the extension was updated runs in a world of its own. It stops when it
+  // hears this and finds that its extension is gone
+  const STARTED = 'originfill:started';
+  document.dispatchEvent(new CustomEvent(STARTED));
+
+  // Held here, so that this copy keeps its own modules if the files are loaded again
+  const Detector = OriginFillDetector;
+  const Filler = OriginFillFiller;
+  const Observer = OriginFillObserver;
+  const Guard = OriginFillSessionGuard;
+  const Panel = OriginFillPanel;
+  const Messages = OriginFillMessages;
 
   let settings = { ...OriginFillDefaultSettings };
   let activeProfile = null;
-  let detection = { type: OriginFillPortals.NONE, confidence: 'none', pageName: '', url: window.location.href };
-  let started = false;
+  let profileError = '';
+  let detection = Detector.detect();
+  let running = true;
 
-  // ─── 1. Message Handler ────────────────────────────────────────
+  function teardown() {
+    if (!running) return;
+    running = false;
+    stopWaiting();
+    clearTimeout(autoFillTimer);
+    Observer.stop();
+    Guard.stop();
+    Filler.stopWatchingPerson();
+    Filler.cancel();
+    Panel.unmount();
+    document.removeEventListener(STARTED, stopIfOrphaned);
+    try { chrome.runtime.onMessage.removeListener(onMessage); } catch (e) { /* extension gone */ }
+    window.__originfillSummary = null;
+  }
+
+  /** After an extension update this copy can no longer reach the extension. */
+  function isOrphaned() {
+    try {
+      return !chrome.runtime?.id;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function stopIfOrphaned() {
+    if (isOrphaned()) teardown();
+    return !running;
+  }
+
+  // ─── What the Page Is ──────────────────────────────────────────
+
+  const portalType = () => (detection.type === OriginFillPortals.NONE ? OriginFillPortals.GENERIC : detection.type);
+  const isEmbedded = window !== window.top;
+
+  /**
+   * Whether the page holds an application form, as opposed to a job posting, a search, a
+   * sign-in or the final review. Decides where the button shows, where automatic filling may
+   * start and whose answers are saved.
+   */
+  function isApplicationPage() {
+    if (isEmbedded && (window.innerWidth < 240 || window.innerHeight < 120)) return false;
+    if (detection.type === OriginFillPortals.WORKDAY) {
+      return Detector.isWorkdayApplication() && !/\b(sign\s*in|create\s+account|review)\b/i.test(Detector.getWorkdayStep().pageName || '');
+    }
+    return Detector.looksLikeApplication();
+  }
+
+  /** For the background, which looks into every frame to find the one with the form. */
+  function summary() {
+    return {
+      filling: Filler.isFilling(),
+      application: isApplicationPage(),
+      fieldCount: Observer.getPageInfo(portalType()).fieldCount,
+      width: window.innerWidth,
+      height: window.innerHeight
+    };
+  }
+
+  // ─── Messages ──────────────────────────────────────────────────
 
   function onMessage(message, sender, sendResponse) {
     const { type, data } = message || {};
+    const reply = (promise) => {
+      promise.then(sendResponse, err => sendResponse({ started: false, reason: 'error', error: err.message }));
+      return true;
+    };
 
     switch (type) {
-      case OriginFillMessages.PING:
-        sendResponse({
-          type: OriginFillMessages.PONG,
-          timestamp: Date.now(),
-          version: chrome.runtime.getManifest().version
-        });
+      case Messages.PING:
+        sendResponse({ type: Messages.PONG, timestamp: Date.now(), version: chrome.runtime.getManifest().version });
         return false;
 
-      case OriginFillMessages.GET_PORTAL_INFO:
-        sendResponse(OriginFillDetector.detect());
-        return false;
+      case Messages.GET_STATE:
+        return reply(getState());
 
-      case OriginFillMessages.GET_STATE:
-        getState().then(sendResponse, err => sendResponse({ error: err.message }));
-        return true;
+      case Messages.DESCRIBE_FIELDS:
+        return reply(describeFields());
 
-      case OriginFillMessages.DESCRIBE_FIELDS:
-        describeFields().then(sendResponse, err => sendResponse({ error: err.message }));
-        return true;
+      case Messages.FILL_ALL:
+      case Messages.FILL_SECTION:
+        return reply(startFill(data?.section || OriginFillSections.ALL, { fillDelay: data?.fillDelay }));
 
-      case OriginFillMessages.FILL_ALL:
-      case OriginFillMessages.FILL_SECTION:
-        startFill(data?.section || OriginFillSections.ALL, data?.fillDelay)
-          .then(sendResponse, err => sendResponse({ started: false, reason: 'error', error: err.message }));
-        return true;
-
-      case OriginFillMessages.CANCEL_FILL:
-        OriginFillFiller.cancel();
+      case Messages.CANCEL_FILL:
+        Filler.cancel();
         sendResponse({ ok: true });
         return false;
 
-      case OriginFillMessages.SESSION_RESTORE:
+      case Messages.SESSION_RESTORE:
         sendResponse({ started: true });
         startRestore();
         return false;
 
-      case OriginFillMessages.PROFILE_UPDATED:
-      case OriginFillMessages.SETTINGS_UPDATED:
-        loadState().then(applySettings);
+      case Messages.DISMISS_RESTORE:
+        return reply(dismissRestore().then(() => ({ ok: true })));
+
+      // Profiles and settings are edited in the settings page and popup; keep up with them
+      case Messages.DATA_CHANGED:
+        onDataChanged();
         return false;
     }
     return false;
   }
 
-  // Profiles and settings are edited in the settings page and popup; keep this tab in sync
-  function onStorageChanged(changes, area) {
-    if (area !== 'local') return;
-    if (changes[OriginFillStorageKeys.PROFILES] || changes[OriginFillStorageKeys.SETTINGS]) {
-      loadState().then(applySettings);
-    }
-  }
-
-  chrome.runtime.onMessage.addListener(onMessage);
-  chrome.storage.onChanged.addListener(onStorageChanged);
-
-  window.__originfillTeardown = () => {
-    try { chrome.runtime.onMessage.removeListener(onMessage); } catch (e) { /* context gone */ }
-    try { chrome.storage.onChanged.removeListener(onStorageChanged); } catch (e) { /* context gone */ }
-    if (OriginFillObserver.isActive()) OriginFillObserver.stop();
-    if (OriginFillSessionGuard.isActive()) OriginFillSessionGuard.stop();
-    OriginFillFiller.cancel();
-    OriginFillPanel.unmount();
-    window.__originfillTeardown = null;
-  };
-
-  /** After an extension update this copy can no longer reach the extension. */
-  function isContextValid() {
+  function send(type, data) {
     try {
-      return !!(chrome.runtime && chrome.runtime.id);
+      return chrome.runtime.sendMessage({ type, data }).catch(() => null);
     } catch (e) {
-      return false;
+      teardown(); // Extension updated or reloaded: this copy is orphaned
+      return Promise.resolve(null);
     }
   }
 
-  // ─── 2. State ──────────────────────────────────────────────────
+  // ─── Settings & Profile ────────────────────────────────────────
 
   /**
    * Load settings and the active profile. Profiles are encrypted and the key never enters the
    * page, so the background decrypts and sends the active profile.
    */
   async function loadState() {
-    if (!isContextValid()) {
-      if (window.__originfillTeardown) window.__originfillTeardown();
-      return;
-    }
-
-    try {
-      const response = await chrome.runtime.sendMessage({ type: OriginFillMessages.GET_PROFILE });
-      settings = { ...OriginFillDefaultSettings, ...(response?.settings || {}) };
-      activeProfile = response?.profile || null;
-    } catch (e) {
-      OriginFillLogger.warn('Could not load profile:', e.message);
-      activeProfile = null;
-    }
+    const response = await send(Messages.GET_PROFILE);
+    settings = { ...OriginFillDefaultSettings, ...(response?.settings || {}) };
+    activeProfile = response?.profile || null;
+    profileError = response?.error || '';
 
     OriginFillLogger.setEnabled(settings.debugLogging);
-    if (activeProfile) {
-      OriginFillLogger.info(`Active profile loaded: ${activeProfile.label} (${activeProfile.id})`);
-    } else {
-      OriginFillLogger.warn('No profile available');
-    }
+    if (activeProfile) OriginFillLogger.info(`Active profile loaded: ${activeProfile.label} (${activeProfile.id})`);
+    else OriginFillLogger.warn('No profile available', profileError);
   }
 
   function hasProfileData(profile) {
@@ -160,34 +168,45 @@
     return !!(p && (p.firstName || p.lastName || p.email));
   }
 
-  function applySettings() {
-    if (!started) return;
-    OriginFillObserver.setAutoFillOnChange(!!settings.autoFillOnDetect);
-    OriginFillObserver.updateProfile(activeProfile);
-    updatePanel(OriginFillObserver.getLastPageInfo(), { force: true });
+  async function onDataChanged() {
+    const wasAutomatic = settings.autoFillOnDetect;
+    await loadState();
+    if (!running) return;
+    // "Each new page" doesn't mean the one that is open
+    if (settings.autoFillOnDetect && !wasAutomatic) Filler.markVisited(activeProfile || {}, portalType());
+    guardAnswers();
+    updatePanel(Observer.getLastPageInfo(), { redraw: true });
+  }
+
+  function guardAnswers() {
+    if (settings.recoveryEnabled === false) {
+      Guard.stop();
+      Panel.hideRecovery();
+      return;
+    }
+    Guard.start({
+      portal: detection.type,
+      isApplication: isApplicationPage,
+      getStep: () => (detection.type === OriginFillPortals.WORKDAY ? Detector.getWorkdayStep().pageName : '')
+    });
   }
 
   async function getState() {
-    detection = OriginFillDetector.detect();
-    const pageInfo = started ? OriginFillObserver.getLastPageInfo() : null;
-    const recovery = started ? await OriginFillSessionGuard.checkRecoveryAvailable() : null;
-    const { report } = OriginFillFiller.getLastReport();
+    await ready;
+    detection = Detector.detect();
+    const pageInfo = Observer.getPageInfo(portalType());
+    const recovery = settings.recoveryEnabled === false ? null : await Guard.findAnswers();
+    const { report } = Filler.getLastReport();
+    const isApplication = isApplicationPage();
 
     return {
       ...detection,
-      portalType: detection.type,
-      platformName: OriginFillDetector.platformName(),
-      pageName: pageInfo?.pageName || detection.pageName,
-      pageNumber: pageInfo?.pageNumber || detection.pageNumber || 1,
-      totalPages: pageInfo?.totalPages || detection.totalPages || 1,
-      fieldCount: pageInfo?.fieldCount ?? null,
-      filling: OriginFillFiller.isFilling(),
+      portalType: isApplication ? portalType() : detection.type,
+      platformName: Detector.platformName(),
+      ...pageInfo,
+      filling: Filler.isFilling(),
       lastFillReport: report && report.url === window.location.href ? report : null,
-      recovery: recovery ? {
-        fieldCount: recovery.restorableCount,
-        savedAt: recovery.savedAt,
-        timedOut: !!recovery.timedOut
-      } : null
+      recovery: recovery ? { fieldCount: recovery.count, savedAt: recovery.savedAt, timedOut: recovery.timedOut } : null
     };
   }
 
@@ -197,126 +216,67 @@
    */
   async function describeFields() {
     await loadState();
-    detection = OriginFillDetector.detect();
-    const portalType = detection.type === OriginFillPortals.NONE ? OriginFillPortals.GENERIC : detection.type;
+    detection = Detector.detect();
     return {
-      portalType,
-      portalName: OriginFillDetector.getPortalDisplayName(portalType),
-      fields: OriginFillFiller.describeFields(activeProfile || {}, portalType)
+      portalType: portalType(),
+      portalName: Detector.getPortalDisplayName(portalType()),
+      fields: Filler.describeFields(activeProfile || {}, portalType())
     };
   }
 
-  // ─── 3. Fill & Restore ─────────────────────────────────────────
+  // ─── Filling ───────────────────────────────────────────────────
 
   /**
    * Start filling the page. Resolves as soon as the fill has started (or was refused).
+   * @param {string} section
+   * @param {{ fillDelay?: number, automatic?: boolean }} [options]
    */
-  async function startFill(section, fillDelayOverride) {
-    if (OriginFillFiller.isFilling()) return { started: false, reason: 'busy' };
+  async function startFill(section, { fillDelay, automatic = false } = {}) {
+    if (Filler.isFilling()) return { started: false, reason: 'busy' };
+    if (isOrphaned()) {
+      Panel.showProblem('OriginFill was updated', 'Reload this page to use the new version here.');
+      return { started: false, reason: 'updated' };
+    }
 
     await loadState();
-    if (!activeProfile || !hasProfileData(activeProfile)) {
-      const error = { error: 'Your profile is empty. Add your details in OriginFill Settings first.', status: 'no_profile' };
-      sendMessage(OriginFillMessages.FILL_ERROR, error);
-      if (settings.showFloatingButton !== false) {
-        ensurePanel();
-        OriginFillPanel.resetDismissal();
-        OriginFillPanel.show({ needsSetup: true });
-      }
-      return { started: false, reason: 'no_profile' };
-    }
-
-    detection = OriginFillDetector.detect();
-    const portalType = detection.type === OriginFillPortals.NONE ? OriginFillPortals.GENERIC : detection.type;
     const usePanel = settings.showFloatingButton !== false;
-    if (usePanel) {
-      ensurePanel();
-      OriginFillPanel.resetDismissal();
-      OriginFillPanel.show({});
+    if (usePanel) ensurePanel();
+
+    if (!hasProfileData(activeProfile)) {
+      const error = profileError || 'Your profile is empty. Add your details in OriginFill Settings first.';
+      send(Messages.FILL_ERROR, { error, status: profileError ? 'unreadable' : 'no_profile' });
+      if (usePanel) {
+        Panel.resetDismissal();
+        Panel.show({ needsSetup: true });
+        if (profileError) Panel.showProblem('Your saved profiles can\'t be opened', 'Settings shows what happened and what you can do.', { section: 'profiles' });
+      }
+      return { started: false, reason: profileError ? 'unreadable' : 'no_profile', error };
     }
 
-    OriginFillFiller.fillAll(activeProfile, portalType, {
+    detection = Detector.detect();
+    if (usePanel) {
+      if (!automatic) Panel.resetDismissal();
+      Panel.show({});
+    }
+
+    Filler.fillAll(activeProfile, portalType(), {
       section,
-      fillDelay: fillDelayOverride ?? settings.fillDelay,
+      automatic,
+      fillDelay: fillDelay ?? settings.fillDelay,
       overwriteExisting: settings.overwriteExisting !== false,
-      onProgress: (current, total, name) => { if (usePanel) OriginFillPanel.showProgress(current, total, name); },
+      onProgress: (current, total, name) => { if (usePanel) Panel.showProgress(current, total, name); },
       onComplete: (report) => {
-        if (!usePanel) return;
-        const { elements } = OriginFillFiller.getLastReport();
-        OriginFillPanel.showReport(report, elements);
+        if (usePanel && report) {
+          Panel.showReport(report, Filler.getLastReport().elements);
+        } else if (usePanel) {
+          Panel.finish();
+          updatePanel(Observer.getLastPageInfo(), { redraw: true });
+        }
+        checkRecovery();
       }
     });
 
-    return { started: true, portalType };
-  }
-
-  async function startRestore() {
-    if (OriginFillFiller.isFilling()) return;
-    detection = OriginFillDetector.detect();
-    const recovery = await OriginFillSessionGuard.checkRecoveryAvailable();
-
-    if (!recovery) {
-      sendMessage(OriginFillMessages.SESSION_RESTORED, {
-        success: false,
-        status: 'nothing_to_restore',
-        error: 'Nothing to restore on this page.',
-        successCount: 0, failedCount: 0, attentionCount: 0, skippedCount: 0, totalFields: 0,
-        portalName: OriginFillDetector.getPortalDisplayName(detection.type),
-        timestamp: new Date().toISOString(),
-        results: []
-      });
-      return;
-    }
-
-    const result = await OriginFillFiller.restoreFromSnapshot(recovery.savedFields, detection.type);
-    if (result.restored > 0) await OriginFillSessionGuard.clearRecovery();
-
-    const results = result.results || [];
-    const report = {
-      success: result.restored > 0,
-      successCount: result.restored,
-      failedCount: result.failed,
-      attentionCount: 0,
-      skippedCount: 0,
-      totalFields: result.total,
-      successRate: result.total > 0 ? Math.round((result.restored / result.total) * 100) : 0,
-      elapsedFormatted: 'instant',
-      portalName: OriginFillDetector.getPortalDisplayName(detection.type),
-      url: window.location.href,
-      timestamp: new Date().toISOString(),
-      results,
-      successResults: results.filter(r => r.status === OriginFillStatus.SUCCESS),
-      attentionResults: [],
-      failedResults: results.filter(r => r.status === OriginFillStatus.FAILED),
-      skippedResults: []
-    };
-
-    sendMessage(OriginFillMessages.SESSION_RESTORED, report);
-    sendMessage(OriginFillMessages.STATS_UPDATED, { totalRecoveries: result.restored > 0 ? 1 : 0 });
-    if (settings.showFloatingButton !== false && started) OriginFillPanel.showReport(report, []);
-  }
-
-  async function checkRecovery() {
-    const recovery = await OriginFillSessionGuard.checkRecoveryAvailable();
-    if (!recovery) {
-      OriginFillPanel.hideRecovery();
-      return;
-    }
-    OriginFillLogger.info('Session recovery available:', recovery.restorableCount, 'fields');
-    if (settings.showFloatingButton !== false) OriginFillPanel.showRecovery(recovery);
-  }
-
-  // ─── 4. In-Page Panel ──────────────────────────────────────────
-
-  function ensurePanel() {
-    OriginFillPanel.mount({
-      onFill: () => startFill(OriginFillSections.ALL),
-      onCancel: () => OriginFillFiller.cancel(),
-      onRestore: () => startRestore(),
-      onDismissRecovery: () => OriginFillSessionGuard.clearRecovery(),
-      onOpenSettings: (section) => sendMessage(OriginFillMessages.OPEN_SETTINGS, { section: section || 'personal' }),
-      onAnswer: (id, answer, elements) => answerQuestion(id, answer, elements)
-    });
+    return { started: true, portalType: portalType() };
   }
 
   /**
@@ -325,111 +285,186 @@
    * @returns {Promise<boolean>}
    */
   async function answerQuestion(id, answer, elements) {
-    const saved = await chrome.runtime.sendMessage({ type: OriginFillMessages.SAVE_FAQ_ANSWER, data: { id, answer } }).catch(() => null);
+    const saved = await send(Messages.SAVE_FAQ_ANSWER, { id, answer });
     if (!saved || !saved.ok) return false;
 
     await loadState();
-    detection = OriginFillDetector.detect();
-    const portalType = detection.type === OriginFillPortals.NONE ? OriginFillPortals.GENERIC : detection.type;
-    const report = await OriginFillFiller.refillFields(elements, activeProfile, portalType);
-    if (report) OriginFillPanel.showReport(report, OriginFillFiller.getLastReport().elements);
+    detection = Detector.detect();
+    const report = await Filler.refillFields(elements, activeProfile, portalType());
+    if (report) Panel.showReport(report, Filler.getLastReport().elements);
     return true;
+  }
+
+  // ─── "Auto-fill Each New Page" ─────────────────────────────────
+
+  let autoFillTimer = null;
+  let stopWaiting = () => {};
+
+  /**
+   * Fill a form that just came up, when the person has asked for that: its empty fields, once,
+   * and only an application they can see. A page in a background tab, or a frame that is hidden
+   * or further down, waits until it's in view.
+   */
+  function fillWhenSeen() {
+    clearTimeout(autoFillTimer);
+    stopWaiting();
+    if (!settings.autoFillOnDetect || !hasProfileData(activeProfile)) return;
+    autoFillTimer = setTimeout(() => whenSeen(async () => {
+      if (!running || Filler.isFilling() || !isApplicationPage() || Detector.asksForPassword()) return;
+      if (!Filler.isNewForm(activeProfile, portalType())) return;
+      if (await Guard.findAnswers()) return; // Their own answers come first: they're being offered
+      startFill(OriginFillSections.ALL, { automatic: true });
+    }), 800);
+  }
+
+  function whenSeen(action) {
+    let observer = null;
+    const check = () => {
+      if (document.visibilityState !== 'visible') return;
+      document.removeEventListener('visibilitychange', check);
+      if (!isEmbedded) {
+        action();
+        return;
+      }
+      // Whether the page around a frame shows it, only the browser knows
+      const box = OriginFillDom.deepQueryAll(document, 'input:not([type="hidden"]), select, textarea').find(OriginFillDom.isInSight);
+      if (!box) return;
+      observer = new IntersectionObserver((entries) => {
+        if (!entries.some(entry => entry.isVisible)) return;
+        observer.disconnect();
+        action();
+      }, { trackVisibility: true, delay: 200 });
+      observer.observe(box);
+    };
+    stopWaiting = () => {
+      document.removeEventListener('visibilitychange', check);
+      if (observer) observer.disconnect();
+    };
+    document.addEventListener('visibilitychange', check);
+    check();
+  }
+
+  // ─── Restoring Answers ─────────────────────────────────────────
+
+  async function checkRecovery() {
+    if (!running || settings.recoveryEnabled === false || Filler.isFilling()) return;
+    const recovery = isApplicationPage() ? await Guard.findAnswers() : null;
+    if (!running) return;
+    if (recovery) Panel.showRecovery(recovery);
+    else Panel.hideRecovery();
+  }
+
+  async function dismissRestore() {
+    Panel.hideRecovery();
+    await Guard.keep({});
+    fillWhenSeen();
+  }
+
+  async function startRestore() {
+    if (Filler.isFilling()) return;
+    detection = Detector.detect();
+    const found = await Guard.findAnswers();
+    if (!found) {
+      send(Messages.SESSION_RESTORED, { status: 'nothing_to_restore', url: window.location.href, results: [] });
+      return;
+    }
+
+    const restored = await Filler.restoreAnswers(found.savedFields, portalType());
+    if (!restored) return;
+    const { report, elements, rest } = restored;
+    await Guard.keep(rest);
+    Guard.save();
+
+    send(Messages.SESSION_RESTORED, report);
+    if (report.successCount + report.attentionCount > 0) send(Messages.STATS_UPDATED, { totalRecoveries: 1 });
+    Panel.hideRecovery();
+    if (settings.showFloatingButton !== false && running) {
+      ensurePanel();
+      Panel.show({});
+      Panel.showReport(report, elements);
+    }
+    fillWhenSeen();
+  }
+
+  // ─── In-Page Panel ─────────────────────────────────────────────
+
+  function ensurePanel() {
+    Panel.mount({
+      onFill: () => startFill(OriginFillSections.ALL),
+      onCancel: () => Filler.cancel(),
+      onRestore: startRestore,
+      onDismissRecovery: dismissRestore,
+      onOpenSettings: (section) => send(Messages.OPEN_SETTINGS, { section: section || 'personal' }),
+      onAnswer: answerQuestion
+    });
   }
 
   /**
    * Show the floating button on application pages only.
+   * @param {Object} pageInfo
+   * @param {{ redraw?: boolean }} [options] - Also when it's already there (new page, new settings)
    */
-  function updatePanel(pageInfo, { force = false } = {}) {
-    if (settings.showFloatingButton === false) {
-      OriginFillPanel.hide();
+  function updatePanel(pageInfo, { redraw = false } = {}) {
+    if (Filler.isFilling()) return;
+    if (settings.showFloatingButton === false || pageInfo.fieldCount === 0 || !isApplicationPage()) {
+      Panel.hide();
       return;
     }
-    if (OriginFillFiller.isFilling() || !pageInfo) return;
+    if (Panel.isVisible() && !redraw) return;
 
-    let eligible = pageInfo.fieldCount > 0;
-    if (detection.type === OriginFillPortals.WORKDAY) {
-      eligible = eligible && OriginFillDetector.isWorkdayApplication() &&
-        !/\b(sign\s*in|create\s+account|review)\b/i.test(pageInfo.pageName || '');
-    } else {
-      // Not on job searches, sign-ups or newsletter boxes: only application forms
-      eligible = eligible && OriginFillDetector.looksLikeApplication();
-    }
-
-    if (!eligible) {
-      OriginFillPanel.hide();
-      return;
-    }
-
-    if (force || !OriginFillPanel.isVisible()) {
-      ensurePanel();
-      const label = detection.type === OriginFillPortals.WORKDAY && pageInfo.pageName && pageInfo.pageName.length <= 24
-        ? pageInfo.pageName
-        : '';
+    ensurePanel();
+    const name = pageInfo.pageName || '';
+    Panel.show({
+      label: detection.type === OriginFillPortals.WORKDAY && name.length <= 24 ? name : '',
       // Workday's "Autofill with Resume" step is just the upload
-      const text = /\bresume\b|\brésumé\b|\bcv\b/i.test(pageInfo.pageName || '') ? 'Upload my résumé' : '';
-      OriginFillPanel.show({ label, text, needsSetup: !hasProfileData(activeProfile) });
-    }
-  }
-
-  // ─── 5. Start ──────────────────────────────────────────────────
-
-  function startWatching() {
-    if (started) return;
-    started = true;
-
-    OriginFillObserver.start({
-      portalType: detection.type,
-      autoFillOnChange: !!settings.autoFillOnDetect,
-      profile: activeProfile,
-      onAutoFill: () => {
-        if (hasProfileData(activeProfile)) startFill(OriginFillSections.ALL);
-      },
-      onPageChange: (pageInfo, { isNewPage }) => {
-        if (isNewPage) {
-          OriginFillPanel.resetDismissal();
-          OriginFillPanel.clearCard();
-          detection = OriginFillDetector.detect();
-          sendMessage(OriginFillMessages.PORTAL_DETECTED, detection);
-          checkRecovery();
-        }
-        updatePanel(pageInfo, { force: isNewPage });
-      }
+      text: /\bresume\b|\brésumé\b|\bcv\b/i.test(name) ? 'Upload my résumé' : '',
+      needsSetup: !hasProfileData(activeProfile)
     });
+  }
 
-    if (settings.recoveryEnabled !== false) {
-      OriginFillSessionGuard.start({
-        portalType: detection.type,
-        applicationUrl: window.location.href
-      });
+  // ─── Watching the Page ─────────────────────────────────────────
+
+  let isLate = !!window.__originfillLate;
+  let sentShown = false;
+
+  function onLook(pageInfo, { isNewPage, fieldsChanged }) {
+    if (stopIfOrphaned()) return;
+
+    if (isNewPage) {
+      detection = Detector.detect();
+      if (detection.type !== OriginFillPortals.NONE) send(Messages.PORTAL_DETECTED, detection);
+      Panel.resetDismissal();
+      Panel.clearCard();
+    } else if (fieldsChanged && Panel.hasReport() && !Filler.isFilling() && Filler.isNewForm(activeProfile || {}, portalType())) {
+      Panel.clearCard(); // The next step, at the same address
+    }
+
+    const wasSent = Detector.applicationWasSent(pageInfo.fieldCount);
+    if (wasSent && !sentShown) Guard.applicationSent();
+    sentShown = wasSent;
+
+    if (isLate) {
+      Filler.markVisited(activeProfile || {}, portalType());
+      isLate = false;
+    }
+    if (isNewPage || fieldsChanged || !Panel.isVisible()) updatePanel(pageInfo, { redraw: isNewPage });
+    if (fieldsChanged && !wasSent) {
+      checkRecovery();
+      fillWhenSeen();
     }
   }
 
-  function sendMessage(type, data) {
-    try {
-      chrome.runtime.sendMessage({ type, data }).catch(() => {});
-    } catch (e) {
-      // Extension updated or reloaded — this copy is orphaned
-      if (window.__originfillTeardown) window.__originfillTeardown();
-    }
-  }
+  // ─── Start ─────────────────────────────────────────────────────
 
-  // ─── Run Initialization ────────────────────────────────────────
+  window.__originfillSummary = summary;
+  document.addEventListener(STARTED, stopIfOrphaned);
+  chrome.runtime.onMessage.addListener(onMessage);
+  Filler.watchPerson();
 
-  detection = OriginFillDetector.detect();
-
-  if (detection.type === OriginFillPortals.NONE) {
-    OriginFillLogger.info('No job portal detected on this page. Listening for on-demand requests.');
-    return; // Don't start observer or session guard on non-portal pages
-  }
-
-  sendMessage(OriginFillMessages.PORTAL_DETECTED, detection);
-
-  loadState().then(() => {
-    startWatching();
-    OriginFillLogger.success(
-      `Initialized on ${OriginFillDetector.getPortalDisplayName(detection.type)} ` +
-      `(${detection.confidence} confidence)`
-    );
+  const ready = loadState().then(() => {
+    if (!running) return;
+    guardAnswers();
+    Observer.start({ portalType: portalType(), onLook });
+    OriginFillLogger.success(`Watching ${Detector.getPortalDisplayName(detection.type)} (${detection.confidence} confidence)`);
   });
-
 })();

@@ -106,11 +106,11 @@ var OriginFillWorkday = (() => {
   /**
    * Find all fillable fields on the current Workday page.
    *
-   * @param {{ root?: ParentNode }} [options]
+   * @param {{ root?: ParentNode, profile?: Object }} [options]
    * @returns {Array<Object>} Field descriptors (element, wrapper, control, label, fieldType,
    *   section, index, profilePath, inputType, confidence, source, …)
    */
-  function getFields({ root = document } = {}) {
+  function getFields({ root = document, profile = null } = {}) {
     const fields = [];
     const claimed = new Set();
 
@@ -143,7 +143,7 @@ var OriginFillWorkday = (() => {
     const resume = findResumeField(root, claimed);
     if (resume && !fields.some(f => f.fieldType === 'resume')) fields.push(resume);
 
-    assignEntryIndexes(fields);
+    OriginFillFieldMapper.assignEntryIndexes(fields, profile);
 
     // Unrecognised questions stay in the list (saved answers may cover them) when they have a label
     const usable = fields.filter(f => f.fieldType || (f.label && !f.ignore));
@@ -415,7 +415,7 @@ var OriginFillWorkday = (() => {
       }
     }
 
-    const classifyControl = control.kind === 'checkbox' ? 'checkbox' : 'text';
+    const classifyControl = { checkbox: 'checkbox', checkboxGroup: 'choice', radio: 'choice' }[control.kind] || 'text';
     const hints = [
       (wrapper.getAttribute('data-automation-id') || '').replace(/^formField-/, ''),
       control.element.getAttribute('aria-label'),
@@ -426,35 +426,32 @@ var OriginFillWorkday = (() => {
   }
 
   /**
-   * Repeating-section fields without an explicit entry number get one by position:
-   * the 2nd "Job Title" on the page belongs to work entry 2.
-   */
-  function assignEntryIndexes(fields) {
-    OriginFillFieldMapper.assignEntryIndexes(fields);
-  }
-
-  /**
    * Résumé upload controls are usually hidden inputs behind a drop zone, sometimes outside
    * any formField wrapper.
    */
   function findResumeField(root, claimed) {
     const inputs = Array.from(root.querySelectorAll(SEL.FILE_INPUT)).filter(i => !claimed.has(i));
     const zones = Array.from(root.querySelectorAll(SEL.DROP_ZONE)).filter(z => !claimed.has(z));
-    const element = inputs.find(i => i.getAttribute('data-automation-id') === 'file-upload-input-ref') || inputs[0] || zones[0];
-    if (!element) return null;
+    // An input and the drop zone around it are one upload
+    const targets = [...inputs, ...zones.filter(z => !inputs.some(i => z.contains(i)))];
 
-    // The section around the upload control (it also lists already-uploaded files)
-    const zoneOfInput = zones.find(z => z.contains(element)) || null;
-    const anchor = zoneOfInput || element;
-    const container = anchor.parentElement?.closest('[role="group"], section, fieldset, [data-automation-id$="Section"], [data-automation-id^="formField-"]') ||
-      anchor.parentElement || anchor;
-    const dropZone = zoneOfInput || zones.find(z => container.contains(z)) || zones[0] || null;
-    const visibleTarget = dropZone || container;
-    if (!OriginFillDom.isVisible(visibleTarget)) return null;
+    const uploads = targets.map(element => {
+      // The section around the upload control (it also lists already-uploaded files)
+      const zone = zones.find(z => z.contains(element)) || null;
+      const anchor = zone || element;
+      const container = anchor.parentElement?.closest('[role="group"], section, fieldset, [data-automation-id$="Section"], [data-automation-id^="formField-"]') ||
+        anchor.parentElement || anchor;
+      const dropZone = zone || (targets.length === 1 ? zones[0] : zones.find(z => container.contains(z))) || null;
+      const heading = container.querySelector('h2, h3, h4, label, legend');
+      const label = OriginFillDom.cleanLabel(heading ? heading.textContent : '');
+      return { element, dropZone, container, label, kind: OriginFillFieldMapper.uploadKind(element, label) };
+    }).filter(u => OriginFillDom.isVisible(u.dropZone || u.container));
 
-    const heading = container.querySelector('h2, h3, h4, label') || null;
-    const label = OriginFillDom.cleanLabel(heading ? heading.textContent : '') || 'Resume/CV';
-    if (/\b(cover\s*letter|transcript|photo)\b/i.test(label)) return null;
+    // A right-to-work document or a certificate gets no résumé
+    const upload = uploads.find(u => u.kind === 'resume') || (uploads.length === 1 && uploads[0].kind === 'unknown' ? uploads[0] : null);
+    if (!upload) return null;
+    const { element, dropZone, container } = upload;
+    const label = upload.label || 'Resume/CV';
 
     return {
       element,
@@ -690,7 +687,7 @@ var OriginFillWorkday = (() => {
         case 'prompt':
           return await fillPrompt(field, value, context.profile, context.candidates);
         case 'date':
-          return await fillDate(field, value);
+          return await fillDate(field, value, context.profile);
         case 'checkbox':
           return await OriginFillDom.setCheckbox(field.element, toBoolean(value));
         case 'radio':
@@ -704,7 +701,7 @@ var OriginFillWorkday = (() => {
         case 'file':
           return { success: false, note: 'File uploads are handled by the filler' };
         default:
-          return await OriginFillDom.fillText(field.element, formatText(field, value, context.profile));
+          return await fillBox(field, value, context);
       }
     } catch (err) {
       OriginFillLogger.error('Workday fillField error:', err);
@@ -717,18 +714,35 @@ var OriginFillWorkday = (() => {
    */
   function formatText(field, value, profile) {
     if (Array.isArray(value)) {
-      return field.fieldType === 'skills' ? value.join(', ') : value.filter(Boolean).join('\n');
+      return ['skills', 'certifications'].includes(field.fieldType) ? value.join(', ') : value.filter(Boolean).join('\n');
     }
     if (typeof value === 'boolean') return toChoice(value);
     if (field.fieldType === 'phone') return nationalPhone(String(value), profile);
-    if (field.fieldType === 'eduStartYear' || field.fieldType === 'eduEndYear') {
-      const date = OriginFillFieldMapper.parseDate(value);
-      return date && date.year ? String(date.year) : String(value);
-    }
-    if (field.fieldType === 'workStartDate' || field.fieldType === 'workEndDate') {
-      return normalizeDate(String(value), field.element) || String(value);
-    }
     return String(value);
+  }
+
+  const DATE_TYPES = /^(workStartDate|workEndDate|eduStartYear|eduEndYear|todayDate)$/;
+
+  /** Type into a plain box, in the shape it asks for (dates, digits only, a length limit). */
+  async function fillBox(field, value, context) {
+    const el = field.element;
+    let text = formatText(field, value, context.profile);
+    let note = '';
+    if (el.tagName === 'INPUT' && !Array.isArray(value)) {
+      const order = OriginFillFieldMapper.dateOrderFor(context.profile);
+      const isDate = context.isDate || DATE_TYPES.test(field.fieldType || '') || el.type === 'date' || el.type === 'month' || OriginFillFormats.hasDateFormat(el);
+      const date = isDate ? OriginFillFieldMapper.parseDate(value, order) : null;
+      if (date && !date.current) {
+        const yearOnly = /^edu/.test(field.fieldType || '') && !OriginFillFormats.hasDateFormat(el) && !/\b(date|month)\b/i.test(field.label) ? 'year' : null;
+        ({ text, note } = OriginFillFormats.dateFor(el, date, { order, part: OriginFillFormats.datePart(field.label) || yearOnly }));
+      } else if (field.fieldType !== 'phone' && (OriginFillFormats.wantsNumber(el) || OriginFillFormats.namesUnit(field.label)) && !/^\s*\d+(\.\d+)?\s*$/.test(text)) {
+        const number = OriginFillFormats.numberFor(text, field.label);
+        if (number) ({ text, note } = number);
+      }
+    }
+    if (!note) ({ text, note } = OriginFillFormats.fitLength(text, el.maxLength));
+    const result = await OriginFillDom.fillText(el, text);
+    return { ...result, note: [result.note, note].filter(Boolean).join('; ') };
   }
 
   /**
@@ -736,15 +750,9 @@ var OriginFillWorkday = (() => {
    * "(555) 123-4567".
    */
   function nationalPhone(phone, profile) {
-    const trimmed = phone.trim();
-    if (!trimmed.startsWith('+')) return trimmed;
-
-    const configured = String(profile?.personal?.phoneCountryCode || '').match(/\+?\s*(\d{1,4})/);
-    if (configured && trimmed.replace(/[^\d+]/g, '').startsWith(`+${configured[1]}`)) {
-      return trimmed.replace(new RegExp(`^\\+\\s*${configured[1]}[\\s.-]*`), '').trim() || trimmed;
-    }
-    const generic = trimmed.match(/^\+\d{1,3}[\s.-]+(.+)$/);
-    return generic ? generic[1].trim() : trimmed;
+    const personal = (profile && profile.personal) || {};
+    const code = String(personal.phoneCountryCode || '').match(/\d{1,4}/);
+    return OriginFillFormats.nationalNumber(phone, code ? code[0] : OriginFillFieldMapper.dialCodeForCountry(personal.country));
   }
 
   function toBoolean(value) {
@@ -790,8 +798,9 @@ var OriginFillWorkday = (() => {
         if (!y) return null;
         const m = month ? readSegment(month) : null;
         const d = day ? readSegment(day) : null;
-        if (m && d) return `${m}/${d}/${y}`;
-        return m ? `${m}/${y}` : String(y);
+        const two = (n) => String(n).padStart(2, '0');
+        if (m && d) return `${y}-${two(m)}-${two(d)}`;
+        return m ? `${y}-${two(m)}` : String(y);
       }
       case 'checkbox':
         return ('checked' in el) ? el.checked : el.getAttribute('aria-checked') === 'true';
@@ -1425,21 +1434,20 @@ var OriginFillWorkday = (() => {
    * Fill a Workday date (separate Month / Day / Year spin boxes, or a single text box).
    * @param {Object} field
    * @param {string} value
+   * @param {Object} [profile] - Says how this person writes dates (05/08 is 5 August in India)
    * @returns {Promise<{ success: boolean, note: string }>}
    */
-  async function fillDate(field, value) {
-    const date = OriginFillFieldMapper.parseDate(value);
+  async function fillDate(field, value, profile) {
+    const date = OriginFillFieldMapper.parseDate(value, OriginFillFieldMapper.dateOrderFor(profile));
     if (!date || date.current) {
       return { success: false, note: date && date.current ? 'Current role — no end date' : `Unrecognized date "${value}"` };
     }
 
     const { month, day, year } = field.parts;
-    const notes = [];
+    const missing = [month && !date.month && 'month', day && !date.day && 'day'].filter(Boolean);
+    const notes = missing.length ? [`Your profile has no ${missing.join(' or ')} for this — please check`] : [];
     const targets = [];
-    if (month) {
-      if (!date.month) notes.push('month assumed January');
-      targets.push([month, date.month || 1, 2]);
-    }
+    if (month) targets.push([month, date.month || 1, 2]);
     if (day) targets.push([day, date.day || 1, 2]);
     if (year) targets.push([year, date.year, 4]);
 
@@ -1496,37 +1504,6 @@ var OriginFillWorkday = (() => {
     input.dispatchEvent(new Event('change', { bubbles: true }));
     await OriginFillDom.delay(40);
     return readSegment(input) === number;
-  }
-
-  /**
-   * Normalize a date value to the format expected by a single text/date input.
-   * Kept for single-box date fields and backwards compatibility.
-   *
-   * @param {string} value - Profile date (YYYY-MM-DD, MM/DD/YYYY, YYYY-MM, June 2024, etc.)
-   * @param {HTMLElement} input - The target input element
-   * @returns {string|null} Formatted date string, or the original value if it can't be parsed
-   */
-  function normalizeDate(value, input) {
-    if (!value) return null;
-    const date = OriginFillFieldMapper.parseDate(value);
-    if (!date || date.current) return value;
-
-    const year = String(date.year);
-    const month = date.month ? String(date.month).padStart(2, '0') : null;
-    const day = date.day ? String(date.day).padStart(2, '0') : null;
-    const placeholder = (input.placeholder || '').toUpperCase();
-
-    if (input.type === 'date') return `${year}-${month || '01'}-${day || '01'}`;
-    if (input.type === 'month') return `${year}-${month || '01'}`;
-    if (placeholder.includes('MM/DD/YYYY') || placeholder.includes('MM-DD-YYYY')) return `${month || '01'}/${day || '01'}/${year}`;
-    if (placeholder.includes('DD/MM/YYYY')) return `${day || '01'}/${month || '01'}/${year}`;
-    if (placeholder.includes('YYYY-MM-DD')) return `${year}-${month || '01'}-${day || '01'}`;
-    if (placeholder.includes('MM/YYYY')) return `${month || '01'}/${year}`;
-    if (placeholder.includes('YYYY')) return year;
-
-    if (month && day) return `${month}/${day}/${year}`;
-    if (month) return `${month}/${year}`;
-    return year;
   }
 
   // ─── Résumé Upload ─────────────────────────────────────────────
@@ -1593,7 +1570,6 @@ var OriginFillWorkday = (() => {
     readValue,
     uploadFile,
     getNextButton,
-    normalizeDate,
     nationalPhone,
 
     // Exposed for tests

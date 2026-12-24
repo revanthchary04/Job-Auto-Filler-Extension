@@ -5,6 +5,7 @@
  *
  *   npm run probe                    all platforms
  *   npm run probe -- ashby lever     some of them
+ *   npm run probe -- https://…       any application form
  *   HEADED=1 npm run probe           watch it
  *
  * Results: per-field lines on stdout and a JSON file (path printed at the end).
@@ -16,8 +17,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { chromium } = require('playwright-core');
+const { findChrome, copyExtension } = require('../tests/e2e/harness');
 
-const ROOT = path.join(__dirname, '..');
+const AT_ONCE = 4; // Pages open at the same time
 
 // A made-up applicant: what a filled-in profile looks like
 const PROFILE = {
@@ -32,7 +34,7 @@ const PROFILE = {
   application: { referralSource: 'LinkedIn', previouslyEmployed: 'No' },
   answers: [],
   faq: {
-    requireSponsorship: 'Yes', authorizedToWork: 'No', over18: 'Yes', willingToRelocate: 'Yes', willingToTravel: 'Yes',
+    requireSponsorship: 'No', authorizedToWork: 'Yes', requireSponsorshipUS: 'Yes', authorizedToWorkUS: 'No', over18: 'Yes', willingToRelocate: 'Yes', willingToTravel: 'Yes',
     shifts: 'Yes', onsite: 'Yes', noticePeriod: '30 days', currentSalary: '12 LPA', expectedSalary: '18 LPA',
     relativesAtCompany: 'No', criminalRecord: 'No', nonCompete: 'No', appliedBefore: 'No', backgroundCheck: 'Yes',
     accommodation: 'No', disability: 'No', majorIllness: 'No', veteran: 'I am not a veteran', gender: 'Female',
@@ -99,7 +101,7 @@ const PLATFORMS = {
     const { results } = await res.json();
     return results && results[0] ? `https://apply.workable.com/${account}/j/${results[0].shortcode}/apply/` : null;
   }),
-  recruitee: () => firstOf(['recruitee', 'bunq', 'mollie', 'tiqets', 'channable'], async (company) => {
+  recruitee: () => firstOf(['tiqets', 'mollie', 'channable', 'recruitee', 'bunq'], async (company) => {
     const { offers } = await getJson(`https://${company}.recruitee.com/api/offers/`);
     return offers && offers[0] ? offers[0].careers_apply_url : null;
   }),
@@ -112,9 +114,14 @@ const PLATFORMS = {
     const positions = await getJson(`https://${company}.breezy.hr/json`);
     return positions && positions[0] ? `${positions[0].url}/apply` : null;
   }),
-  bamboohr: () => firstOf(['bamboohr', 'smarterhq', 'evisort', 'apptegy'], async (company) => {
-    const { result } = await getJson(`https://${company}.bamboohr.com/careers/list`);
-    return result && result[0] ? `https://${company}.bamboohr.com/careers/${result[0].id}` : null;
+  pinpoint: () => firstOf(['workwithus', 'careers', 'pinpoint'], async (company) => {
+    const { data } = await getJson(`https://${company}.pinpointhq.com/postings.json`);
+    return data && data[0] ? `${data[0].url || `https://${company}.pinpointhq.com${data[0].path}`}/applications/new` : null;
+  }),
+  jobvite: () => firstOf(['nutanix', 'barracuda-networks-inc', 'logitech'], async (company) => {
+    const html = await getText(`https://jobs.jobvite.com/${company}/jobs`);
+    const link = (html.match(/href="(\/[^"]+\/job\/o[A-Za-z0-9]+)"/) || [])[1];
+    return link ? `https://jobs.jobvite.com${link}/apply` : null;
   }),
   teamtailor: () => firstOf(['career', 'teamtailor', 'kry', 'voi'], async (company) => {
     const html = await getText(`https://${company}.teamtailor.com/jobs`);
@@ -125,90 +132,92 @@ const PLATFORMS = {
 
 // ─── Probe ───
 
-function findChrome() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const dirs = [path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'), path.join(os.homedir(), '.cache', 'ms-playwright')];
-  const rels = ['chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    'chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', 'chrome-linux64/chrome', 'chrome-linux/chrome'];
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    for (const build of fs.readdirSync(dir).filter(d => /^chromium-\d+$/.test(d)).sort().reverse()) {
-      for (const rel of rels) {
-        const full = path.join(dir, build, rel);
-        if (fs.existsSync(full)) return full;
-      }
+/** What OriginFill sees on one page, as lines to print and as data. */
+async function describe(context, sw, name, url) {
+  const page = await context.newPage();
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    // Forms are drawn after the page has loaded, and often in a frame that arrives later still
+    for (let waited = 0, boxes = 0; waited < 9000 && boxes < 6; waited += 500) {
+      await page.waitForTimeout(500);
+      const counts = await Promise.all(page.frames().map(f => f.evaluate(() => document.querySelectorAll('input:not([type=hidden]), select, textarea').length).catch(() => 0)));
+      boxes = Math.max(...counts);
     }
+    await page.waitForTimeout(2500);
+
+    const described = await sw.evaluate(async (pageUrl) => {
+      const plain = (u) => String(u || '').split('#')[0];
+      const tab = (await chrome.tabs.query({})).find(t => plain(t.url) === plain(pageUrl));
+      if (!tab) return { error: 'tab not found' };
+      try {
+        // The way the popup starts it, in the frame the popup would fill
+        const { ok, frames, error } = await ensureRuntime(tab.id);
+        return ok ? await chrome.tabs.sendMessage(tab.id, { type: 'DESCRIBE_FIELDS' }, { frameId: pickFrame(frames).frameId }) : { error };
+      } catch (e) {
+        return { error: e.message };
+      }
+    }, page.url());
+
+    if (!described.fields) return { data: { url: page.url(), ...described }, lines: [`  ${described.error}`] };
+    const counts = {};
+    described.fields.forEach(f => { counts[f.action] = (counts[f.action] || 0) + 1; });
+    return {
+      data: { url: page.url(), ...described },
+      lines: [
+        `  ${described.portalName} · ${described.fields.length} fields · ${JSON.stringify(counts)}`,
+        ...described.fields.map(f => `   ${f.action.padEnd(12)} ${String(f.control).padEnd(9)} ${(f.fieldType || '').padEnd(16)} ${f.label.slice(0, 70)}${f.value !== undefined ? `  → ${String(f.value).slice(0, 40)}` : ''}${f.note ? `  (${f.note.slice(0, 60)})` : ''}`)
+      ]
+    };
+  } catch (e) {
+    const error = e.message.split('\n')[0];
+    return { data: { url, error }, lines: [`  failed: ${error}`] };
+  } finally {
+    await page.close();
   }
-  throw new Error('No Chromium found. Run `npx playwright install chromium` or set CHROME_PATH.');
 }
 
 async function main() {
-  const wanted = process.argv.slice(2).filter(a => PLATFORMS[a]);
-  const names = wanted.length ? wanted : Object.keys(PLATFORMS);
+  const args = process.argv.slice(2);
+  const links = args.filter(a => /^https?:/.test(a)).map(url => [url.replace(/^https?:\/\//, '').replace(/[?&](for|token)=/g, '/').split('/').slice(0, 4).join('/').slice(0, 70), async () => url]);
+  const wanted = args.filter(a => PLATFORMS[a]).map(name => [name, PLATFORMS[name]]);
+  const jobs = links.length + wanted.length ? [...wanted, ...links] : Object.entries(PLATFORMS);
 
-  const context = await chromium.launchPersistentContext(fs.mkdtempSync(path.join(os.tmpdir(), 'originfill-probe-')), {
+  // A copy that may enter every site: many companies show these forms at their own address
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'originfill-probe-'));
+  const extension = path.join(dir, 'extension');
+  copyExtension(extension, ['*://*/*']);
+  const context = await chromium.launchPersistentContext(path.join(dir, 'user'), {
     executablePath: findChrome(),
     headless: !process.env.HEADED,
     viewport: { width: 1280, height: 900 },
-    args: [`--disable-extensions-except=${ROOT}`, `--load-extension=${ROOT}`]
+    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`]
   });
-  let [sw] = context.serviceWorkers();
-  if (!sw) sw = await context.waitForEvent('serviceworker');
-  await sw.evaluate(async (profile) => {
-    await chrome.storage.local.set({
-      originfill_profiles: [profile],
-      originfill_settings: { activeProfileId: profile.id, autoDetect: true, autoFillOnDetect: false, showFloatingButton: true, useEncryption: false }
-    });
-  }, PROFILE);
-  await new Promise(r => setTimeout(r, 1000));
-  for (const p of context.pages()) if (p.url().includes('settings.html')) await p.close();
-
   const results = {};
-  for (const name of names) {
-    process.stdout.write(`\n▸ ${name}: `);
-    const url = await PLATFORMS[name]().catch(() => null);
-    if (!url) {
-      console.log('no open job found');
-      results[name] = { error: 'no open job found' };
-      continue;
-    }
-    console.log(url);
+  try {
+    const sw = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+    await sw.evaluate(async (profile) => {
+      await chrome.storage.local.set({
+        originfill_profiles: [profile],
+        originfill_settings: { activeProfileId: profile.id, autoFillOnDetect: false, showFloatingButton: true }
+      });
+    }, PROFILE);
 
-    const page = await context.newPage();
-    try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      // Wait for the form to render (single-page apps draw it after load)
-      await page.waitForFunction(() => document.querySelectorAll('input:not([type=hidden]), select, textarea').length >= 3, null, { timeout: 20000 }).catch(() => {});
-      await page.waitForTimeout(2500);
-
-      const described = await sw.evaluate(async (pageUrl) => {
-        const tabs = await chrome.tabs.query({});
-        const tab = tabs.find(t => t.url && t.url.split('#')[0] === pageUrl.split('#')[0]) || tabs.find(t => t.active);
-        if (!tab) return { error: 'tab not found' };
-        try {
-          await ensureRuntime(tab.id); // Same injection the popup uses; a no-op where the content script already runs
-          return await chrome.tabs.sendMessage(tab.id, { type: 'DESCRIBE_FIELDS' });
-        } catch (e) {
-          return { error: e.message };
-        }
-      }, page.url());
-
-      results[name] = { url: page.url(), ...described };
-      if (described && described.fields) {
-        const counts = described.fields.reduce((acc, f) => ({ ...acc, [f.action]: (acc[f.action] || 0) + 1 }), {});
-        console.log(`  ${described.portalName} · ${described.fields.length} fields · ${JSON.stringify(counts)}`);
-        described.fields.forEach(f => console.log(`   ${f.action.padEnd(12)} ${String(f.control).padEnd(9)} ${(f.fieldType || '').padEnd(16)} ${f.label.slice(0, 70)}${f.value !== undefined ? `  → ${String(f.value).slice(0, 40)}` : ''}${f.note ? `  (${f.note.slice(0, 60)})` : ''}`));
-      } else {
-        console.log(`  ${described && described.error}`);
+    const queue = [...jobs];
+    const work = async () => {
+      for (let job = queue.shift(); job; job = queue.shift()) {
+        const [name, find] = job;
+        const url = await find().catch(() => null);
+        const { data, lines } = url ? await describe(context, sw, name, url) : { data: { error: 'no open job found' }, lines: ['  no open job found'] };
+        results[name] = data;
+        console.log([`\n▸ ${name}: ${url || ''}`, ...lines].join('\n'));
       }
-    } catch (e) {
-      console.log(`  failed: ${e.message.split('\n')[0]}`);
-      results[name] = { url, error: e.message.split('\n')[0] };
-    }
-    await page.close();
+    };
+    await Promise.all(Array.from({ length: AT_ONCE }, work));
+  } finally {
+    await context.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  await context.close();
   const out = process.env.PROBE_OUT || path.join(os.tmpdir(), `originfill-probe-${Date.now()}.json`);
   fs.writeFileSync(out, JSON.stringify(results, null, 2));
   console.log(`\nSaved ${out}`);

@@ -273,31 +273,6 @@ describe('OriginFillFuzzyMatch.pickOption', () => {
   });
 });
 
-describe('OriginFillFiller snapshots', () => {
-  beforeEach(() => {
-    document.body.innerHTML = `
-      <label for="e">Email</label><input id="e" value="ada@example.com">
-      <label for="p">Password</label><input id="p" type="password" value="hunter2">
-      <label for="c">City</label><input id="input-77" value="London">
-      <input type="file" id="f">`;
-    // The detector mock reads labels by id
-    document.querySelector('#input-77').id = 'input-77';
-  });
-
-  it('never captures passwords or files', () => {
-    const snapshot = OriginFillFiller.captureFieldSnapshot();
-    const values = Object.values(snapshot).map(e => e.value);
-    expect(values).toContain('ada@example.com');
-    expect(values).not.toContain('hunter2');
-    expect(Object.keys(snapshot).some(k => k.includes('f'))).toBe(false);
-  });
-
-  it('ignores generated Workday ids when keying fields', () => {
-    const snapshot = OriginFillFiller.captureFieldSnapshot();
-    expect(Object.keys(snapshot).some(k => k.includes('input-77'))).toBe(false);
-  });
-});
-
 describe('OriginFillFiller.valueMatches', () => {
   it('compares dates, phones, aliases and lists', () => {
     expect(OriginFillFiller.valueMatches('1/2022', '2022-01', { control: 'date', fieldType: 'workStartDate' })).toBe(true);

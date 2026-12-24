@@ -31,8 +31,14 @@ var OriginFillFiller = (() => {
   /** @type {number} Fill start timestamp */
   let _fillStartTime = 0;
 
-  /** Input types never captured in recovery snapshots */
-  const SNAPSHOT_EXCLUDED_TYPES = new Set(['hidden', 'password', 'file', 'submit', 'button', 'reset', 'image', 'search']);
+  /** @type {Set<string>} Fields OriginFill has been over on each page; an automatic fill leaves them alone */
+  const _visited = new Set();
+
+  /** @type {WeakSet<Element>} Controls the person has typed or clicked in */
+  const _edited = new WeakSet();
+
+  /** @type {boolean} The fill running now was started by the page opening, not by the person */
+  let _automatic = false;
 
   /** Extra passes after the first one, for fields that appear while filling */
   const MAX_EXTRA_PASSES = 2;
@@ -48,8 +54,11 @@ var OriginFillFiller = (() => {
    * @param {string} [options.section='all'] - Section to fill (personal, education, workExperience, all)
    * @param {number} [options.fillDelay=150] - Delay between fields in ms
    * @param {boolean} [options.overwriteExisting=true] - Replace values already in fields
+   * @param {boolean} [options.automatic=false] - Nobody asked for this fill ("Auto-fill each new
+   *   page"): only empty fields OriginFill hasn't been over yet, and none the person has edited
    * @param {Function} [options.onProgress] - Progress callback(current, total, fieldName)
-   * @param {Function} [options.onComplete] - Completion callback(report)
+   * @param {Function} [options.onComplete] - Completion callback(report); null when an automatic
+   *   fill found nothing to do
    * @returns {Promise<Object>} Fill report
    */
   async function fillAll(profile, portalType, options = {}) {
@@ -59,6 +68,7 @@ var OriginFillFiller = (() => {
     }
 
     _filling = true;
+    _automatic = !!options.automatic;
     _cancelRequested = false;
     _unrecognized = 0;
     _currentResults = [];
@@ -67,21 +77,17 @@ var OriginFillFiller = (() => {
 
     const section = options.section || OriginFillSections.ALL;
     const fillDelay = options.fillDelay ?? OriginFillTiming.FILL_DELAY_DEFAULT;
-    const overwrite = options.overwriteExisting !== false;
+    const overwrite = options.overwriteExisting !== false && !_automatic;
     const onProgress = options.onProgress || (() => {});
     const onComplete = options.onComplete || (() => {});
     const adapter = getAdapter(portalType);
+    const isWanted = (field) => !_automatic || isUntouched(field);
 
     OriginFillLogger.time('Fill operation');
     OriginFillLogger.info(`Starting fill: portal=${portalType}, section=${section}`);
 
-    // Notify popup that fill has started
-    sendMessage(OriginFillMessages.FILL_PROGRESS, {
-      phase: 'started',
-      current: 0,
-      total: 0,
-      section
-    });
+    // Tell the popup, unless it may come to nothing
+    if (!_automatic) sendMessage(OriginFillMessages.FILL_PROGRESS, { phase: 'started', current: 0, total: 0, section });
 
     try {
       // Workday shows no Work Experience / Education entries until "Add" is clicked
@@ -93,7 +99,13 @@ var OriginFillFiller = (() => {
         }
       }
 
-      let fields = await waitForFillableFields(adapter, section, profile);
+      let fields = (await waitForFillableFields(adapter, section, profile)).filter(isWanted);
+
+      if (fields.length === 0 && _automatic) {
+        _filling = false;
+        onComplete(null); // Nobody asked, so there is nothing to explain
+        return null;
+      }
 
       if (fields.length === 0) {
         OriginFillLogger.warn('No fillable fields found after wait');
@@ -116,6 +128,7 @@ var OriginFillFiller = (() => {
         };
 
         _lastReport = errorReport;
+        _filling = false;
         onComplete(errorReport);
         sendMessage(OriginFillMessages.FILL_ERROR, errorReport);
         return errorReport;
@@ -129,7 +142,9 @@ var OriginFillFiller = (() => {
 
         for (const field of fields) {
           if (_cancelRequested) break;
+          if (!isWanted(field)) continue; // Edited while the others were being filled
           handled.add(field.element);
+          _visited.add(signature(field));
 
           const label = field.label || field.automationId || field.fieldType || 'field';
           processed++;
@@ -170,7 +185,7 @@ var OriginFillFiller = (() => {
         // answering "Yes" opens follow-up questions.
         await delay(300);
         fields = filterBySection(adapter.getFields({ profile }), section)
-          .filter(f => !handled.has(f.element) && f.element.isConnected);
+          .filter(f => !handled.has(f.element) && f.element.isConnected && isWanted(f));
       }
 
       // Generate report
@@ -221,13 +236,67 @@ var OriginFillFiller = (() => {
     return portalType === OriginFillPortals.WORKDAY ? OriginFillWorkday : OriginFillGeneric;
   }
 
+  // ─── Automatic Fills ───────────────────────────────────────────
+
+  /** A field by what it asks, so one drawn again (or a heading that changed) isn't new. */
+  function signature(field) {
+    return [window.location.pathname, field.section, field.index, field.label || field.automationId || field.fieldType].join('|');
+  }
+
+  function isUntouched(field) {
+    return !_visited.has(signature(field)) && ![field.element, ...(field.controls || [])].some(el => _edited.has(el));
+  }
+
+  /**
+   * Whether the form on the page is one OriginFill hasn't been over: the page just opened, or
+   * the next step came up. A single follow-up question isn't a new form.
+   * @param {Object} profile
+   * @param {string} portalType
+   * @returns {boolean}
+   */
+  function isNewForm(profile, portalType) {
+    const fields = getAdapter(portalType).getFields({ profile }).filter(f => !f.ignore);
+    const fresh = fields.filter(f => !_visited.has(signature(f)));
+    return fresh.length > 0 && fresh.length >= fields.length / 2;
+  }
+
+  /** Leave the form on the page to the person: it was open before automatic filling could start. */
+  function markVisited(profile, portalType) {
+    getAdapter(portalType).getFields({ profile }).forEach(f => _visited.add(signature(f)));
+  }
+
+  /** Notes what the person edits themselves, and gives way when they type during an automatic fill. */
+  function onPersonActs(event) {
+    if (!event.isTrusted) return;
+    const path = event.composedPath().filter(node => node.nodeType === 1);
+    if (path.some(node => node.id === 'originfill-panel-host')) return;
+    if (event.type === 'keydown') {
+      if (_filling && _automatic) cancel();
+      return;
+    }
+    if (_filling) return; // Rich-text editors report what OriginFill inserts as typed
+    // A click on "Yes" counts for the question around the button
+    (event.type === 'click' ? path.slice(0, 5) : path.slice(0, 1)).forEach(node => _edited.add(node));
+  }
+
+  const PERSON_EVENTS = ['input', 'change', 'click', 'keydown'];
+
+  function watchPerson() {
+    PERSON_EVENTS.forEach(type => document.addEventListener(type, onPersonActs, true));
+  }
+
+  function stopWatchingPerson() {
+    PERSON_EVENTS.forEach(type => document.removeEventListener(type, onPersonActs, true));
+  }
+
   /**
    * Add a report row. A field re-rendered between passes (e.g. the address block after picking
-   * a Country) keeps a single row in the report: the latest one.
+   * a Country) keeps a single row in the report: the latest one. Two fields with the same label
+   * get a row each.
    */
   function recordResult(result, element, field) {
     const key = `${result.field}|${field.section || ''}|${field.index ?? ''}`;
-    const existing = _currentResults.findIndex(r => r.key === key);
+    const existing = _currentResults.findIndex((r, i) => r.key === key && (_resultElements[i] === element || !_resultElements[i].isConnected));
     if (existing >= 0) {
       _currentResults[existing] = { ...result, key };
       _resultElements[existing] = element;
@@ -255,9 +324,10 @@ var OriginFillFiller = (() => {
    */
   async function processField(field, profile, { adapter, overwrite }) {
     const label = field.label || field.automationId || field.fieldType || 'Field';
+    const type = field.fieldType || 'question';
     const row = (status, value, note, extra = {}) => ({
       field: label,
-      fieldType: field.fieldType || 'question',
+      fieldType: type,
       status,
       value,
       note,
@@ -267,7 +337,7 @@ var OriginFillFiller = (() => {
     if (field.ignore || !field.element || !field.element.isConnected) return null;
 
     // ─── Résumé upload ───
-    if (field.fieldType === 'resume' || field.control === 'file') {
+    if (field.fieldType === 'resume') {
       const upload = await handleResumeUpload(field, profile, adapter);
       let status = OriginFillStatus.SUCCESS;
       if (!upload.fileName) status = OriginFillStatus.SKIPPED;          // Nothing saved to upload
@@ -279,13 +349,18 @@ var OriginFillFiller = (() => {
     if (plan.ignore) return null;
     if (plan.skip) return row(OriginFillStatus.SKIPPED, '—', plan.skip.note, plan.skip.faq ? { faq: plan.skip.faq } : {});
     const { value, candidates, answerNote, common } = plan;
+    // The person's own answer isn't a country, a degree… even when the label looks like one
+    if (plan.own) field = { ...field, fieldType: null };
 
     // ─── Already filled? ───
+    const context = { profile, candidates, many: plan.many, place: plan.place, isDate: plan.isDate };
     const existing = typeof adapter.readValue === 'function' ? adapter.readValue(field) : null;
-    if (field.control === 'checkbox') {
+    if (isSingleBox(field)) {
       if (existing === toBoolean(value)) return row(OriginFillStatus.SUCCESS, maskSensitiveValue(value, field.fieldType), 'Already set');
     } else if (!isEmpty(existing)) {
-      if (valueMatches(existing, value, field) || (candidates && candidates.some(c => valueMatches(existing, c, field)))) {
+      const order = OriginFillFieldMapper.dateOrderFor(profile);
+      const holds = adapter.holds ? adapter.holds(field, value, context) : false;
+      if (holds || valueMatches(existing, value, field, order) || (candidates && candidates.some(c => valueMatches(existing, c, field, order)))) {
         return row(OriginFillStatus.SUCCESS, maskSensitiveValue(value, field.fieldType), 'Already filled');
       }
       if (!overwrite) {
@@ -297,15 +372,20 @@ var OriginFillFiller = (() => {
     // A college or course the list lacks gets "Other"; note the text boxes on show first, so the
     // "Please specify" box that picking it reveals can be told apart
     const boxesBefore = OriginFillFieldMapper.allowsOtherOption(field.fieldType) ? visibleTextBoxes() : null;
-    let result = await adapter.fillField(field, value, { profile, candidates });
-    if (!result.success && field.element.isConnected) {
+    let result = await adapter.fillField(field, value, context);
+    if (!result.success && !result.skip && field.element.isConnected && !/^No option matches|^Not in the list/.test(result.note || '')) {
       await delay(OriginFillTiming.FIELD_RETRY_DELAY);
-      result = await adapter.fillField(field, value, { profile, candidates });
+      result = await adapter.fillField(field, value, context);
+    }
+    // The profile lacks the part this field asks for (the month of a graduation)
+    if (result.skip) return row(OriginFillStatus.SKIPPED, '—', result.note);
+    if (!result.success && field.fieldType === 'skills' && /^(No option matches|Not in the list)/.test(result.note || '')) {
+      return row(OriginFillStatus.SKIPPED, '—', 'None of your skills are in its list');
     }
 
     // The user's own answers are exact; only label-guessed fields, fuzzy option picks and
     // worked-out answers need a second look
-    const fromAnswers = !!answerNote;
+    const fromAnswers = !!plan.own;
     const guessedField = !fromAnswers &&
       OriginFillFieldMapper.getConfidenceScore(field.confidence || 'high') < OriginFillConfidenceThresholds.AUTO_FILL;
     const notes = [result.note, answerNote];
@@ -314,11 +394,12 @@ var OriginFillFiller = (() => {
     // A worked-out answer the form doesn't offer (your city isn't one of its offices): ask
     // instead of reporting a failure
     if (!result.success && common && common.derived && /^Worked out/.test(answerNote)) {
-      return row(OriginFillStatus.SKIPPED, '—', `Answer "${common.entry.question}" once in Settings → Common Questions`, { faq: faqPrompt(common.entry) });
+      const { note, faq } = askOnce(common);
+      return row(OriginFillStatus.SKIPPED, '—', note, { faq });
     }
 
     let status = result.success ? OriginFillStatus.SUCCESS : OriginFillStatus.FAILED;
-    if (result.success && (result.note || guessedField || /please check/.test(answerNote))) {
+    if (result.success && (result.note || guessedField || /please check/i.test(answerNote))) {
       status = OriginFillStatus.ATTENTION;
     }
 
@@ -338,30 +419,48 @@ var OriginFillFiller = (() => {
    * it's skipped. 1. A Saved Answer the user wrote for this question  2. A Common Question they
    * answered  3. Profile data. Sensitive questions are only ever answered from 1 or 2.
    * @returns {{ value?: any, candidates?: string[]|null, answerNote?: string, common?: Object|null,
-   *   skip?: { note: string, faq?: Object }, ignore?: boolean }}
+   *   skip?: { note: string, faq?: Object }, ignore?: boolean, isDate?: boolean, own?: boolean,
+   *   place?: Object|null, many?: string[][]|null }}
    */
   function decide(field, profile) {
     const label = field.label || field.automationId || field.fieldType || 'Field';
-    const saved = OriginFillFieldMapper.findSavedAnswer(profile, label);
-    const common = OriginFillFAQ.find(profile, label, field.contextText);
+    if (field.control === 'file') return field.required ? { skip: { note: 'Upload this one yourself' } } : { ignore: true };
+    const singleBox = isSingleBox(field);
+    // "First Name (as on passport)" asks for the name, not about the passport
+    const asked = field.unnamed ? '' : field.fieldType ? OriginFillFieldMapper.plainLabel(label) : label;
+    const saved = OriginFillFieldMapper.findSavedAnswer(profile, asked);
+    const common = OriginFillFAQ.find(profile, asked, field.contextText, { control: singleBox ? 'checkbox' : field.control });
     const sensitive = OriginFillFieldMapper.isSensitiveText(
-      `${label} | ${OriginFillFieldMapper.hintToWords(field.automationId || '')}`,
-      { isTextarea: field.control === 'textarea' }
+      `${asked} | ${OriginFillFieldMapper.hintToWords(field.automationId || '')}`,
+      { isTextarea: field.control === 'textarea' || field.control === 'richtext' }
     );
     const isQuestion = sensitive.isSensitive || !field.fieldType;
 
-    if (saved && isQuestion) return { value: saved.answer, candidates: null, answerNote: 'From your saved answers', common };
+    const outside = !saved && OriginFillFieldMapper.outsidersEnter(profile, label);
+    if (outside) return { value: outside.text, candidates: null, answerNote: `The form asks for this outside ${outside.country} — please check` };
+
+    // "If located in the US, in what city and state do you live?"
+    const elsewhere = !saved && OriginFillFieldMapper.forPeopleElsewhere(profile, label, field.fieldType);
+    if (elsewhere) return field.required ? { skip: { note: `Only for people in ${elsewhere}` } } : { ignore: true };
+
+    if (saved && isQuestion) return { value: saved.answer, candidates: null, answerNote: saved.review || 'From your saved answers', common, own: true };
     if (common && common.answer && isQuestion) {
-      return {
-        value: common.answer,
-        candidates: common.candidates,
-        answerNote: common.derived ? 'Worked out from your profile — please check' : 'From your common answers',
-        common
-      };
+      const answerNote = common.review || (!common.derived ? 'From your common answers' : common.entry.certain ? 'From your profile' : 'Worked out from your profile — please check');
+      if (singleBox && (common.entry.about === 'you' || !/^(yes|no)$/i.test(common.answer))) {
+        // One box of an answer list ("Female", "No, I don't have a disability") or a statement
+        // ("I have a disability"): tick it when it says the same as the answer
+        const says = !!OriginFillFuzzyMatch.pickOption([{ text: label }], common.candidates) ||
+          (common.answer === 'Yes' && !/^(yes|no)\b/i.test(label));
+        return says ? { value: 'Yes', candidates: null, answerNote, common, own: true } : { ignore: true };
+      }
+      // "English, Hindi" is two answers in a list
+      const items = common.entry.separate ? common.answer.split(/\s*[,;]\s*(?![^()]*\))/).filter(Boolean) : [];
+      const place = common.entry.id === 'preferredLocation' ? { anyCity: true, country: (profile.personal || {}).country } : null;
+      return { value: common.answer, candidates: common.candidates, answerNote, common, own: true, place, isDate: !!common.entry.date, many: items.length > 1 ? items.map(item => [...new Set([item, item.replace(/\s*\([^)]*\)/g, '')])]) : null };
     }
     if (common && isQuestion) {
       if (common.short) return field.required ? { skip: { note: 'Add more preferred locations in Settings → Common Questions' } } : { ignore: true };
-      return { skip: { note: `Answer "${common.entry.question}" once in Settings → Common Questions`, faq: faqPrompt(common.entry) } };
+      return { skip: askOnce(common) };
     }
     if (sensitive.isSensitive) return { skip: { note: sensitive.reason } };
     if (!field.fieldType) {
@@ -370,23 +469,67 @@ var OriginFillFiller = (() => {
     }
 
     let value = OriginFillFieldMapper.resolveFieldValue(profile, field.fieldType, field.index);
+    // Asked for once more, or beside a "Website" box: it's the same link
+    if (isEmpty(value) && field.fieldType === 'website' && /\bportfolio\b/i.test(label)) value = OriginFillFieldMapper.resolveFieldValue(profile, 'website', 0);
     let candidates = null;
     let answerNote = '';
+    let own = false;
+    if (field.fieldType === 'previouslyEmployed') {
+      // "Have you ever worked at Acme?" when Acme is one of your jobs
+      const employer = OriginFillFieldMapper.employerNamedIn(profile, label);
+      if (employer) return { value: 'Yes', candidates: null, answerNote: `${employer} is in your work history — please check`, common: null, own: true };
+    }
     if (isEmpty(value) && saved) {
       value = saved.answer;
       answerNote = 'From your saved answers';
+      own = true;
     } else if (isEmpty(value) && common && common.answer) {
       value = common.answer;
       candidates = common.candidates;
       answerNote = 'From your common answers';
+      own = true;
     }
 
     if (isEmpty(value)) {
       // Unchecked "I currently work here" with no current job is simply correct
       if (field.fieldType === 'isCurrent') return { ignore: true };
+      // A job you still have has no end date; ticking "I work here" usually takes the box away
+      if (field.fieldType === 'workEndDate' && OriginFillFieldMapper.resolveFieldValue(profile, 'isCurrent', field.index)) {
+        return field.required && !field.hasCurrentBox ? { skip: { note: 'You still work here, but the form wants an end date' } } : { ignore: true };
+      }
       return field.required || field.source === 'workday-exact' ? { skip: { note: missingValueNote(profile, field) } } : { ignore: true };
     }
-    return { value, candidates, answerNote, common };
+    // "Top 5 skills", "any three skills"
+    const few = field.fieldType === 'skills' && Array.isArray(value) && OriginFillFieldMapper.howMany(label);
+    if (few) value = value.slice(0, few);
+    if (field.fieldType === 'gpa') {
+      const wrongScale = OriginFillFormats.wrongScale(String(value), label, field.element);
+      if (wrongScale) return { skip: { note: wrongScale } };
+    }
+    if (!answerNote && !field.entry && ['company', 'jobTitle'].includes(field.fieldType) && OriginFillFieldMapper.asksForCurrentJob(label)) {
+      const [latest] = OriginFillFieldMapper.getWorkEntries(profile);
+      if (latest && !OriginFillFieldMapper.isOngoing(latest, profile)) answerNote = 'This job has ended in your profile — please check';
+    }
+    return { value, candidates, answerNote, common, own, place: OriginFillFieldMapper.placeOf(profile, field.fieldType, field.index) };
+  }
+
+  /** A lone tick box: it is ticked or not, there is nothing to choose. */
+  function isSingleBox(field) {
+    return field.control === 'checkbox' || (field.control === 'ariaCheckbox' && field.parts.options.length === 1);
+  }
+
+  /** Report note and prompt for a common question the person hasn't answered yet. */
+  function askOnce(common) {
+    return {
+      note: `Answer "${common.question}" once in Settings → Common Questions`,
+      faq: {
+        id: common.id,
+        question: common.question,
+        choices: common.entry.choices ? Object.keys(common.entry.choices) : null,
+        placeholder: common.entry.placeholder || '',
+        multiline: !!common.entry.multiline
+      }
+    };
   }
 
   /**
@@ -401,7 +544,7 @@ var OriginFillFiller = (() => {
     const fields = adapter.getFields({ profile });
     const seen = new Set(fields.flatMap(f => f.controls || [f.element]));
     const rows = fields.map(field => {
-      const isFile = field.fieldType === 'resume' || field.control === 'file';
+      const isFile = field.fieldType === 'resume';
       const plan = isFile ? { value: '(your résumé)' } : decide(field, profile);
       return {
         label: field.label,
@@ -431,17 +574,6 @@ var OriginFillFiller = (() => {
       });
     });
     return rows;
-  }
-
-  /** What the report needs to let the person answer a common question on the spot. */
-  function faqPrompt(entry) {
-    return {
-      id: entry.id,
-      question: entry.question,
-      choices: entry.choices ? Object.keys(entry.choices) : null,
-      placeholder: entry.placeholder || '',
-      multiline: !!entry.multiline
-    };
   }
 
   /**
@@ -483,7 +615,14 @@ var OriginFillFiller = (() => {
   const FORM_CONTROL = 'input:not([type="hidden"]), select, textarea, button[aria-haspopup]';
   // Search boxes inside open dropdowns (Select2, Chosen, Workday) are never the answer box
   const POPUP_PARTS = '.select2-dropdown, .select2-search, .chosen-drop, [data-automation-widget="wd-popup"], [role="listbox"]';
-  const SPECIFY_LABEL = /\b(specify|others?|not\s+(listed|found|in\s+(the\s+)?list)|unlisted|enter\s+(your\s+|the\s+)?(college|school|university|institut\w*|course|degree|branch|major|stream|field|specialization|source)|name\s+of\s+(your\s+|the\s+)?(college|school|university|institut\w*))\b/i;
+  const SPECIFY_LABEL = /\b(specify|not\s+(listed|found|in\s+(the\s+)?list)|unlisted|enter\s+(your\s+|the\s+)?(college|school|university|institut\w*|course|degree|branch|major|stream|field|specialization|source)|name\s+of\s+(your\s+|the\s+)?(college|school|university|institut\w*))\b|^(if\s+)?others?\W*$/i;
+  // "Other college name" goes with the college list; "Other qualifications" is a question of its own
+  const OTHER_OF = Object.freeze({
+    institution: /\b(college|school|university|institut\w*)\b/i,
+    degree: /\b(degree|course|program(me)?)\b/i,
+    fieldOfStudy: /\b(branch|stream|major|field|discipline|speciali[sz]ation|subject)\b/i,
+    referralSource: /\b(source|hear|heard|channel)\b/i
+  });
 
   function visibleTextBoxes() {
     return new Set(Array.from(document.querySelectorAll(TEXT_BOX))
@@ -508,7 +647,8 @@ var OriginFillFiller = (() => {
     const next = controls.slice(start + 1, start + 3)
       .filter(el => el.matches(TEXT_BOX) && !el.disabled && !el.readOnly);
     const isNew = (box) => !!before && !before.has(box);
-    const saysSo = (box) => SPECIFY_LABEL.test(`${OriginFillDetector.getInputLabel(box) || ''} ${box.placeholder || ''}`);
+    const saysSo = (box) => [OriginFillDetector.getInputLabel(box) || '', box.placeholder || ''].some(text =>
+      SPECIFY_LABEL.test(text.trim()) || (/\bothers?\b/i.test(text) && !!OTHER_OF[field.fieldType] && OTHER_OF[field.fieldType].test(text)));
     return next.find(box => isNew(box) && saysSo(box)) || next.find(isNew) ||
       (newOnly ? null : next.find(saysSo)) || null;
   }
@@ -564,6 +704,7 @@ var OriginFillFiller = (() => {
       if (entries.length === 0) {
         return `Your profile has no ${isWork ? 'work experience' : 'education'} — add it in Settings → ${place}`;
       }
+      if (field.missingLevel) return `Your profile has no ${field.missingLevel} — add it in Settings → Education, or leave this`;
       if ((field.index || 0) >= entries.length) {
         const noun = isWork ? (entries.length === 1 ? 'job' : 'jobs') : (entries.length === 1 ? 'school' : 'schools');
         return `Your profile has ${entries.length} ${noun}; this is entry ${(field.index || 0) + 1}`;
@@ -577,7 +718,7 @@ var OriginFillFiller = (() => {
   /**
    * Whether the value already in a field is what the profile would put there.
    */
-  function valueMatches(existing, desired, field) {
+  function valueMatches(existing, desired, field, order = 'mdy') {
     const haveItems = Array.isArray(existing) ? existing.map(String) : String(existing).split(/\s*,\s*/);
     if (Array.isArray(desired)) {
       return desired.every(d => haveItems.some(h => OriginFillFuzzyMatch.isSameText(h, String(d))));
@@ -590,9 +731,9 @@ var OriginFillFiller = (() => {
     const have = String(existing).trim();
     if (field.control === 'date' || /StartDate|EndDate|Year$/.test(field.fieldType || '')) {
       const a = OriginFillFieldMapper.parseDate(have);
-      const b = OriginFillFieldMapper.parseDate(desired);
+      const b = OriginFillFieldMapper.parseDate(desired, order);
       if (a && b && !a.current && !b.current) {
-        return a.year === b.year && (!a.month || !b.month || a.month === b.month);
+        return a.year === b.year && (!a.month || !b.month || a.month === b.month) && (!a.day || !b.day || a.day === b.day);
       }
     }
     if (field.fieldType === 'phone') {
@@ -659,9 +800,8 @@ var OriginFillFiller = (() => {
     for (const waitTime of retryDelays) {
       if (waitTime > 0) await delay(waitTime);
 
-      const fields = filterBySection(adapter.getFields({ profile }), section)
-        .filter(f => !f.ignore && (f.fieldType || f.required));
-      if (fields.length > 0) return fields;
+      const fields = filterBySection(adapter.getFields({ profile }), section).filter(f => !f.ignore);
+      if (fields.some(f => f.fieldType || f.required || !decide(f, profile).ignore)) return fields;
     }
 
     return [];
@@ -768,7 +908,40 @@ ${idx + 1}. tag=${input.tagName}
     };
   }
 
-  // ─── Session Snapshot ──────────────────────────────────────────
+  // ─── Answers to Restore ────────────────────────────────────────
+
+  const NEVER_SAVED = new Set(['hidden', 'password', 'file', 'submit', 'button', 'reset', 'image', 'search']);
+  // Payment, sign-in and government ID details, by name or label
+  const PRIVATE = new RegExp('\\b(' + [
+    'pass\\s?(word|code|phrase)', 'otp', 'one\\s?time', '(verification|security|access)\\s?code', 'security\\s?(question|answer)', 'captcha',
+    'cvv', 'cvc', '(credit|debit|payment)\\s?card', 'card\\s?(number|no|num|expiry)', 'name\\s?on\\s?card', 'cc\\s?(number|num|no|exp|csc|name)',
+    'iban', 'ifsc', '(swift|bic)\\s?(code|number)', 'routing\\s?(number|no)', 'sort\\s?code', 'bank\\s?account', 'account\\s?(number|no|num)', 'upi',
+    'ssn', 'sin', 'social\\s?(security|insurance)', 'national\\s?(id|insurance|identity)', 'aadhaa?r', 'pan\\s?(card|number|no)',
+    'passport\\s?(number|no|num)', 'tax\\s?(id|number|payer)', 'licen[cs]e\\s?(number|no)'
+  ].join('|') + ')\\b', 'i');
+
+  /** @type {WeakSet<Element>} Boxes that have held a password ("Show password" turns them into text boxes) */
+  const _passwords = new WeakSet();
+
+  function isPrivate(input) {
+    if (input.type === 'password') _passwords.add(input);
+    if (_passwords.has(input) || NEVER_SAVED.has((input.type || '').toLowerCase())) return true;
+    if (/\b(cc-\w+|one-time-code|(current|new)-password)\b/.test(input.getAttribute('autocomplete') || '')) return true;
+    // Such numbers are typed; "What is your national identity?" with a list of choices isn't one
+    if (input.type === 'radio' || input.type === 'checkbox' || input.tagName === 'SELECT') return false;
+    const toWords = (text) => (text || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[^a-z0-9]+/gi, ' ').trim();
+    const label = toWords(OriginFillDetector.getInputLabel(input));
+    return [input.name, input.id].some(name => PRIVATE.test(toWords(name))) || PRIVATE.test(label) || /^pan$/i.test(label);
+  }
+
+  /** A text box that only takes what is picked from its list: the text alone may not count. */
+  const isPicker = (input) => input.matches('input[role="combobox"], input[aria-haspopup="listbox"], input[aria-autocomplete="list"], input[aria-autocomplete="both"]');
+
+  /** The boxes whose answers can be saved, also those inside web components. */
+  function savedInputs() {
+    return OriginFillDom.deepQueryAll(document, 'input, select, textarea, [contenteditable="true"]')
+      .filter(input => !isPrivate(input) && !input.closest('[data-originfill-ui]') && !OriginFillGeneric.isOutsideForm(input));
+  }
 
   /**
    * A key for an input that survives page reloads. Workday's ids ("input-6") are regenerated
@@ -778,194 +951,182 @@ ${idx + 1}. tag=${input.tagName}
     const automationId = input.getAttribute('data-automation-id');
     if (automationId && !/^(searchBox|textInputBox|dateSection\w*)$/.test(automationId)) return `aid:${automationId}`;
     if (input.name && !/^\d+$|^input-\d+$/.test(input.name)) return `name:${input.name}`;
-    if (input.id && !/^input-\d+$|^\d+$|[0-9a-f]{16,}/i.test(input.id)) return `id:${input.id}`;
-    return '';
+    if (input.id && !/^input-\d+$|^\d+$|[0-9a-f]{16,}|^react-select-|^:r/i.test(input.id)) return `id:${input.id}`;
+    return `label:${labelKey(OriginFillDetector.getInputLabel(input))}:${typeOf(input)}`;
   }
 
-  function snapshotInputs() {
-    return Array.from(document.querySelectorAll('input, select, textarea')).filter(input => {
-      if (SNAPSHOT_EXCLUDED_TYPES.has((input.type || '').toLowerCase())) return false;
-      if (/^(cc-|one-time-code|current-password|new-password)/.test(input.getAttribute('autocomplete') || '')) return false;
-      return !input.closest('[data-originfill-ui]');
+  const typeOf = (input) => (input.matches('[contenteditable]') ? 'richtext' : input.type || input.tagName.toLowerCase());
+  const labelKey = (label) => OriginFillFuzzyMatch.normalize(label).slice(0, 80);
+  const isToggle = (type) => type === 'checkbox' || type === 'radio';
+
+  function currentValue(input) {
+    const type = typeOf(input);
+    if (type === 'checkbox') return input.checked;
+    if (type === 'richtext') return OriginFillDom.getText(input) ? input.innerText.trim() : '';
+    if (type === 'select-multiple') return Array.from(input.selectedOptions).map(o => o.value);
+    return input.value;
+  }
+
+  const isBlank = (value) => (Array.isArray(value) ? value.length === 0 : !value);
+
+  /**
+   * The questions on the page, each with its key: one per box, one per group of radio buttons.
+   * @returns {Map<string, { inputs: HTMLElement[], type: string, label: string }>}
+   */
+  function questionsOnPage() {
+    const questions = new Map();
+    const counts = {};
+    savedInputs().forEach(input => {
+      const base = stableKey(input);
+      const type = typeOf(input);
+      if (type === 'radio') {
+        if (questions.has(base)) questions.get(base).inputs.push(input);
+        else questions.set(base, { inputs: [input], type, label: OriginFillDetector.getInputLabel(input) });
+        return;
+      }
+      counts[base] = (counts[base] || 0) + 1;
+      questions.set(counts[base] > 1 ? `${base}#${counts[base]}` : base, { inputs: [input], type, label: OriginFillDetector.getInputLabel(input) });
     });
+    return questions;
   }
 
-  function labelKey(input) {
-    return OriginFillFuzzyMatch.normalize(OriginFillDetector.getInputLabel(input)).slice(0, 80);
+  function answerTo({ inputs, type }) {
+    if (type !== 'radio') return currentValue(inputs[0]);
+    const chosen = inputs.find(i => i.checked);
+    return chosen ? chosen.value : '';
   }
 
   /**
-   * Capture a snapshot of all currently filled fields on the page.
-   * Used for session recovery on field blur. Passwords, files and payment fields are never captured.
-   *
-   * @returns {Object} Snapshot of field values
+   * What is filled in on the page, for restoring it after a sign-out. Passwords, files, and
+   * payment and government ID numbers are never included.
+   * @returns {{ fields: Object<string, { value: any, type: string, label: string }>, blank: string[] }}
+   *   `blank` holds the keys of the boxes that are empty
    */
-  function captureFieldSnapshot() {
-    const snapshot = {};
-    const occurrences = {};
-
-    snapshotInputs().forEach(input => {
-      const isToggle = input.type === 'checkbox' || input.type === 'radio';
-      const value = isToggle ? input.checked : input.value;
-      if (!value) return;
-
-      const label = OriginFillDetector.getInputLabel(input);
-      const base = stableKey(input) || `label:${labelKey(input)}:${input.type || input.tagName.toLowerCase()}`;
-      const occurrence = (occurrences[base] || 0) + 1;
-      occurrences[base] = occurrence;
-
-      snapshot[occurrence > 1 ? `${base}#${occurrence}` : base] = {
-        value,
-        type: input.type || input.tagName.toLowerCase(),
-        label,
-        base,
-        occurrence,
-        optionValue: input.type === 'radio' ? input.value : undefined
-      };
+  function captureAnswers() {
+    const fields = {};
+    const blank = [];
+    questionsOnPage().forEach((question, key) => {
+      const value = answerTo(question);
+      if (isBlank(value)) blank.push(key);
+      else fields[key] = { value, type: question.type, label: question.label };
     });
-
-    return snapshot;
+    return { fields, blank };
   }
 
-  /**
-   * Find the input a snapshot entry came from.
-   */
-  function findSnapshotTarget(entry, inputs) {
-    const base = entry.base || '';
-    let matches;
-
-    if (base.startsWith('aid:')) {
-      matches = inputs.filter(i => i.getAttribute('data-automation-id') === base.slice(4));
-    } else if (base.startsWith('name:')) {
-      matches = inputs.filter(i => i.name === base.slice(5));
-    } else if (base.startsWith('id:')) {
-      matches = inputs.filter(i => i.id === base.slice(3));
-    } else {
-      const wanted = OriginFillFuzzyMatch.normalize(entry.label).slice(0, 80);
-      matches = inputs.filter(i => (i.type || i.tagName.toLowerCase()) === entry.type && labelKey(i) === wanted);
+  /** The question a saved answer belongs to: the same key, and not another question under it. */
+  function questionFor(key, saved, questions) {
+    const question = questions.get(key);
+    if (!question || (isToggle(question.type) !== isToggle(saved.type))) return null;
+    if (question.type !== 'radio') {
+      const [now, then] = [question.label, saved.label].map(labelKey);
+      if (now && then && !now.includes(then) && !then.includes(now)) return null;
     }
-
-    if (entry.type === 'radio') {
-      return matches.find(i => i.value === entry.optionValue) || null;
-    }
-    return matches[(entry.occurrence || 1) - 1] || null;
+    // A radio button can be drawn by its label; anything else has to be on show
+    const onShow = (i) => OriginFillDetector.isVisible(i) || (isToggle(question.type) && !!i.closest('label') && OriginFillDetector.isVisible(i.closest('label')));
+    return question.inputs.some(onShow) ? question : null;
   }
 
   /**
-   * How many snapshot entries have a matching field on the current page.
-   * @param {Object} snapshot
-   * @returns {number}
+   * How much of a saved copy could be put back on this page.
+   * @param {Object} savedFields
+   * @returns {{ count: number, missing: number }} `count` answers differ from what is on the
+   *   page; `missing` of them are blank now
    */
-  function countRestorable(snapshot) {
-    const inputs = snapshotInputs();
-    return Object.values(snapshot || {}).filter(entry => {
-      const element = findSnapshotTarget(entry, inputs);
-      return element && OriginFillDetector.isVisible(element) && needsRestore(entry, element);
-    }).length;
+  function countRestorable(savedFields) {
+    const questions = questionsOnPage();
+    let count = 0;
+    let missing = 0;
+    Object.entries(savedFields || {}).forEach(([key, saved]) => {
+      const question = questionFor(key, saved, questions);
+      if (!question) return;
+      const value = answerTo(question);
+      if (String(value) === String(saved.value)) return;
+      count++;
+      if (isBlank(value)) missing++;
+    });
+    return { count, missing };
   }
 
-  /** Whether the field on the page no longer holds the saved value. */
-  function needsRestore(entry, element) {
-    if (element.type === 'checkbox' || element.type === 'radio') return element.checked !== !!entry.value;
-    return (element.value || '') !== String(entry.value ?? '');
-  }
+  const NOT_OFFERED = 'That choice isn\'t offered any more';
 
   /**
-   * Restore fields from a session snapshot.
+   * Put saved answers back. Answering one question can bring up the next, so what isn't on the
+   * page is looked for again as long as something was restored.
    *
-   * @param {Object} snapshot - Field snapshot from captureFieldSnapshot()
-   * @param {string} portalType - Detected portal type
-   * @returns {Promise<Object>} Detailed restore report
+   * @param {Object} savedFields - From captureAnswers()
+   * @param {string} portalType
+   * @returns {Promise<{ report: Object, elements: HTMLElement[], rest: Object }|null>} null while
+   *   a fill is running; `rest` are the answers to keep: their boxes aren't here (a later step),
+   *   or didn't take them
    */
-  async function restoreFromSnapshot(snapshot, portalType) {
-    if (!snapshot || Object.keys(snapshot).length === 0) {
-      return { success: false, restored: 0, failed: 0, skipped: 0, total: 0, results: [] };
-    }
-    if (_filling) {
-      return { success: false, busy: true, restored: 0, failed: 0, skipped: 0, total: 0, results: [] };
-    }
-
+  async function restoreAnswers(savedFields, portalType) {
+    if (_filling) return null;
     _filling = true;
+    _automatic = false;
+    _unrecognized = 0;
+    _fillStartTime = performance.now();
+    const results = [];
+    const elements = [];
+    const refused = {};
+    const waiting = { ...savedFields };
     try {
-      return await restoreEntries(snapshot, portalType);
+      for (let progress = true; progress && Object.keys(waiting).length > 0;) {
+        progress = false;
+        let questions = questionsOnPage();
+        for (const [key, saved] of Object.entries(waiting)) {
+          let question = questionFor(key, saved, questions);
+          if (question && !question.inputs[0].isConnected) { // Drawn again after the last answer
+            questions = questionsOnPage();
+            question = questionFor(key, saved, questions);
+          }
+          if (!question) continue;
+          delete waiting[key];
+          progress = true;
+          const label = saved.label || key.replace(/^\w+:/, '');
+          sendMessage(OriginFillMessages.FILL_PROGRESS, {
+            phase: 'restore', current: results.length + 1, total: Object.keys(savedFields).length, fieldName: label, section: 'recovery'
+          });
+          const { success, note } = await putBack(question, saved).catch(error => ({ success: false, note: error.message }));
+          if (!success && note !== NOT_OFFERED) refused[key] = saved;
+          results.push({
+            field: label,
+            fieldType: saved.type,
+            status: !success ? OriginFillStatus.FAILED : note ? OriginFillStatus.ATTENTION : OriginFillStatus.SUCCESS,
+            value: maskSensitiveValue(saved.value, saved.type),
+            note: success ? note : (note || 'Could not restore')
+          });
+          elements.push(question.inputs[0]);
+          question.inputs.forEach(input => _edited.add(input)); // The person's own answers
+          await delay(30);
+        }
+        if (progress && Object.keys(waiting).length > 0) await delay(300);
+      }
     } finally {
       _filling = false;
     }
+    OriginFillLogger.info(`Restored ${results.length - Object.keys(refused).length} answers, ${Object.keys(waiting).length} not on this page`);
+    return { report: generateReport(results, portalType), elements, rest: { ...waiting, ...refused } };
   }
 
-  async function restoreEntries(snapshot, portalType) {
-    const entries = Object.entries(snapshot);
-    const total = entries.length;
-    const inputs = snapshotInputs();
-    let restored = 0;
-    let failed = 0;
-    const results = [];
-
-    OriginFillLogger.info(`Starting restore of ${total} fields on ${portalType}`);
-
-    for (let i = 0; i < total; i++) {
-      const [key, entry] = entries[i];
-      const label = entry.label || key;
-      let note = '';
-      let ok = false;
-
-      sendMessage(OriginFillMessages.FILL_PROGRESS, {
-        phase: 'restore',
-        current: i + 1,
-        total,
-        fieldName: label,
-        section: 'recovery'
-      });
-
-      try {
-        const element = findSnapshotTarget(entry, inputs);
-
-        if (!element || !OriginFillDetector.isVisible(element)) {
-          note = 'Field not found on this page';
-        } else if (!needsRestore(entry, element)) {
-          ok = true; // Already holds the saved value
-        } else if (element.type === 'checkbox') {
-          ok = (await OriginFillDom.setCheckbox(element, !!entry.value)).success;
-        } else if (element.type === 'radio') {
-          if (!element.checked) element.click();
-          ok = element.checked;
-        } else if (element.tagName === 'SELECT') {
-          const option = Array.from(element.options).find(o => o.value === entry.value);
-          ok = option ? (await OriginFillDom.selectNativeOption(element, option.textContent.trim())).success : false;
-        } else {
-          const result = await OriginFillDom.fillText(element, entry.value);
-          ok = result.success;
-          note = result.note;
-        }
-      } catch (err) {
-        note = err.message;
-        OriginFillLogger.debug(`Restore failed for ${key}:`, err.message);
-      }
-
-      if (ok) restored++;
-      else failed++;
-
-      results.push({
-        field: label,
-        fieldType: entry.type,
-        status: ok ? OriginFillStatus.SUCCESS : OriginFillStatus.FAILED,
-        value: maskSensitiveValue(entry.value, entry.type),
-        note: ok ? '' : (note || 'Could not restore')
-      });
-
-      await delay(30);
+  async function putBack({ inputs, type }, saved) {
+    const [input] = inputs;
+    if (String(answerTo({ inputs, type })) === String(saved.value)) return { success: true, note: '' };
+    if (type === 'radio') {
+      const choice = inputs.find(i => i.value === saved.value);
+      if (!choice) return { success: false, note: NOT_OFFERED };
+      return OriginFillDom.setCheckbox(choice, true);
     }
-
-    OriginFillLogger.info(`Snapshot restored: ${restored} success, ${failed} failed`);
-    return {
-      success: restored > 0,
-      partial: failed > 0,
-      restored,
-      failed,
-      skipped: 0,
-      total,
-      results
-    };
+    if (type === 'checkbox') return OriginFillDom.setCheckbox(input, true);
+    if (input.tagName === 'SELECT') {
+      const wanted = [].concat(saved.value);
+      const options = Array.from(input.options).filter(o => wanted.includes(o.value));
+      if (options.length === 0) return { success: false, note: NOT_OFFERED };
+      await OriginFillDom.commitSelect(input, () => options.forEach(o => { o.selected = true; }));
+      return { success: options.every(o => o.selected || !o.isConnected), note: '' };
+    }
+    if (type === 'richtext') return OriginFillDom.fillRichText(input, saved.value);
+    const typed = await OriginFillDom.fillText(input, saved.value);
+    return typed.success && !typed.note && isPicker(input) ? { success: true, note: 'Pick it from the list again if the page asks' } : typed;
   }
 
   // ─── Control ───────────────────────────────────────────────────
@@ -1080,9 +1241,13 @@ ${idx + 1}. tag=${input.tagName}
     getLastReport,
     refillFields,
     describeFields,
-    captureFieldSnapshot,
+    isNewForm,
+    markVisited,
+    watchPerson,
+    stopWatchingPerson,
+    captureAnswers,
     countRestorable,
-    restoreFromSnapshot,
+    restoreAnswers,
     generateReport,
     getFieldsForPortal,
     maskSensitiveValue,

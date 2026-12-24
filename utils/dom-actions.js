@@ -63,6 +63,36 @@ var OriginFillDom = (() => {
   }
 
   /**
+   * Whether a person could actually see an element: rendered, not see-through, not shrunk to
+   * nothing, clipped away or pushed off the page. Pages hide boxes for robots that way.
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function isInSight(el) {
+    if (!isVisible(el)) return false;
+    let opacity = 1;
+    for (let node = el; node && node.nodeType === 1; node = parentOf(node)) {
+      const style = window.getComputedStyle(node);
+      if (style.opacity !== '') opacity *= Number(style.opacity);
+      if (opacity < 0.1) return false;
+      if (node !== el && /hidden|clip|scroll|auto/.test(style.overflow || '') && node.getClientRects().length) {
+        const frame = node.getBoundingClientRect();
+        if (frame.width < 2 || frame.height < 2) return false;
+      }
+    }
+    if (el.getClientRects().length === 0) return true; // Laid out by its children (display: contents)
+    const box = el.getBoundingClientRect();
+    return box.width >= 2 && box.height >= 2 && box.right + window.scrollX > 0 && box.bottom + window.scrollY > 0;
+  }
+
+  /** The parent element, stepping out of a shadow root to its host. */
+  function parentOf(node) {
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode && node.getRootNode();
+    return root && root.host ? root.host : null;
+  }
+
+  /**
    * querySelectorAll that also looks inside open shadow roots (web components, such as
    * SmartRecruiters' form fields), in document order.
    * @param {Document|Element|ShadowRoot} root
@@ -102,7 +132,8 @@ var OriginFillDom = (() => {
   function cleanLabel(text) {
     return (text || '')
       .replace(/[*✱∗]/g, ' ')
-      .replace(/\(\s*required\s*\)|\brequired\b/gi, ' ')
+      // Markers and messages only: "required" can be part of the question ("Skills required…")
+      .replace(/[([]\s*(required|optional)\s*[)\]]|\bthis\s+(field|question)\s+is\s+required\b\.?|^\s*required\s*[:–—-]|\brequired\s*$/gi, ' ')
       .replace(/\s+/g, ' ')
       .replace(/[\s:]+$/, '')
       .trim();
@@ -152,8 +183,36 @@ var OriginFillDom = (() => {
    * Dispatch the full pointer → mouse → click sequence on an element.
    * Some widgets open on mousedown, others on click; this covers both.
    * @param {HTMLElement} el
+   * @param {{ andFocus?: boolean }} [options] - andFocus: also focus it, between press and
+   *   release as a browser does (react-select only opens when they come in that order)
    */
-  function click(el) {
+  function click(el, { andFocus = false } = {}) {
+    withoutSubmitting(el, () => pressAndRelease(el, andFocus));
+  }
+
+  /**
+   * Run a click that must not send the form. A <button> without a type submits: Yes / No
+   * buttons are often written that way.
+   */
+  function withoutSubmitting(el, action) {
+    const button = el.closest ? el.closest('button') : null;
+    const sends = button && button.type === 'submit' && button.form ? button.getAttribute('type') : undefined;
+    const block = (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    window.addEventListener('submit', block, true);
+    if (sends !== undefined) button.type = 'button';
+    try {
+      action();
+    } finally {
+      if (sends === null) button.removeAttribute('type');
+      else if (sends !== undefined) button.setAttribute('type', sends);
+      window.removeEventListener('submit', block, true);
+    }
+  }
+
+  function pressAndRelease(el, andFocus) {
     const rect = el.getBoundingClientRect();
     const base = {
       bubbles: true,
@@ -171,6 +230,7 @@ var OriginFillDom = (() => {
     el.dispatchEvent(new MouseEvent('mouseover', base));
     el.dispatchEvent(new Pointer('pointerdown', { ...pointer, buttons: 1 }));
     el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+    if (andFocus) focus(el);
     el.dispatchEvent(new Pointer('pointerup', pointer));
     el.dispatchEvent(new MouseEvent('mouseup', base));
     el.dispatchEvent(new MouseEvent('click', { ...base, detail: 1 }));
@@ -233,6 +293,21 @@ var OriginFillDom = (() => {
     }
   }
 
+  /**
+   * Put text into a search box at once, with the key events typing gives (some lists search
+   * on key down, some on key up, most on input).
+   * @param {HTMLInputElement} el
+   * @param {string} text - '' clears it, without a Backspace that would drop a picked value
+   */
+  function searchText(el, text) {
+    if (!text && !el.value) return;
+    const key = text.slice(-1);
+    if (key) el.dispatchEvent(keyEvent('keydown', key));
+    setNativeValue(el, text);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: text || null, inputType: text ? 'insertText' : 'deleteContentBackward' }));
+    if (key) el.dispatchEvent(keyEvent('keyup', key));
+  }
+
   // ─── Values ────────────────────────────────────────────────────
 
   /**
@@ -273,7 +348,7 @@ var OriginFillDom = (() => {
     await delay(30);
 
     // Masked inputs (phone numbers) sometimes reject a bulk value; type it instead
-    if (el.value !== text && digitsOf(el.value) !== digitsOf(text)) {
+    if (el.value !== text && !isReformatted(el.value, text)) {
       setNativeValue(el, '');
       el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
       await typeText(el, text);
@@ -284,10 +359,7 @@ var OriginFillDom = (() => {
     await delay(30);
 
     const current = el.value || '';
-    if (current === text) return { success: true, note: '' };
-    if (current && digitsOf(current) && digitsOf(current) === digitsOf(text)) {
-      return { success: true, note: '' }; // Same number, portal applied its own formatting
-    }
+    if (current === text || isReformatted(current, text)) return { success: true, note: '' };
     if (current.trim()) return { success: true, note: `Portal changed the value to "${current}"` };
     return { success: false, note: 'Value did not stick' };
   }
@@ -357,62 +429,66 @@ var OriginFillDom = (() => {
    * @param {HTMLElement[]} radios - Radio inputs (or role="radio" elements) in one group
    * @param {string|string[]} values - The answer, or its wordings best first
    * @param {Function} labelOf - Returns the label text for a radio
+   * @param {{ fieldType?: string, place?: Object, many?: string[][] }} [context] - many: several
+   *   answers, best first; the first one offered is taken
    * @returns {Promise<{ success: boolean, note: string }>}
    */
-  async function chooseRadio(radios, values, labelOf) {
-    const candidates = (Array.isArray(values) ? values : [values]).map(String);
+  async function chooseRadio(radios, values, labelOf, { many, ...context } = {}) {
+    const answers = many && many.length ? many : [(Array.isArray(values) ? values : [values]).map(String)];
     const options = radios.map(el => ({ el, text: labelOf(el) || el.value || '' }));
-    const match = OriginFillFuzzyMatch.pickOption(options, candidates);
-    if (!match) {
-      return { success: false, note: `No option matches "${candidates[0]}" (options: ${options.map(o => o.text).join(', ')})` };
-    }
-
+    const match = answers.map(wordings => OriginFillFuzzyMatch.pickOption(options, wordings, context)).find(Boolean);
+    if (!match) return { success: false, note: noOption(answers[0][0], options) };
     if (isChecked(match.el)) return { success: true, note: '' };
 
-    scrollIntoView(match.el);
-    match.el.click();
-    await waitFor(() => isChecked(match.el), { timeout: 1000 });
-    if (!isChecked(match.el) && !('checked' in match.el)) {
-      // role="radio" widgets that listen for the pointer, not click()
-      click(match.el);
-      await waitFor(() => isChecked(match.el), { timeout: 1000 });
-    }
+    await pressOption(match.el);
     const ok = isChecked(match.el);
-    return { success: ok, note: ok ? '' : 'Radio selection did not stick' };
+    return { success: ok, note: ok ? matchNote(match) : 'Radio selection did not stick' };
   }
+
+  async function pressOption(el) {
+    scrollIntoView(el);
+    withoutSubmitting(el, () => el.click());
+    await waitFor(() => isChecked(el), { timeout: 1000 });
+    if (!isChecked(el) && !('checked' in el)) {
+      // role="radio" widgets that listen for the pointer, not click()
+      click(el);
+      await waitFor(() => isChecked(el), { timeout: 1000 });
+    }
+  }
+
+  const noOption = (wanted, options) => `No option matches "${wanted}" (options: ${options.map(o => o.text).join(', ').slice(0, 200)})`;
+  const matchNote = (match) => (match.confidence === 'exact' || match.confidence === 'high' ? '' : `Selected "${match.text}"`);
 
   /**
    * Tick the box(es) in a group whose labels match the answer, e.g. "No, I do not have a
-   * disability…" on a self-identification form. Several answers can be comma separated.
+   * disability…" on a self-identification form.
    * @param {HTMLElement[]} boxes
    * @param {string[]} values - The answer, or its wordings best first
    * @param {Function} labelOf
+   * @param {{ fieldType?: string, place?: Object, many?: string[][] }} [context] - many: the
+   *   wordings of each of several answers (skills, languages)
    * @returns {Promise<{ success: boolean, note: string }>}
    */
-  async function chooseCheckboxes(boxes, values, labelOf) {
+  async function chooseCheckboxes(boxes, values, labelOf, { many, ...context } = {}) {
     const candidates = (Array.isArray(values) ? values : [values]).map(String);
     const options = boxes.map(el => ({ el, text: labelOf(el) || el.value || '' }));
-    const answers = candidates.length === 1 && candidates[0].includes(',')
-      ? candidates[0].split(',').map(a => [a.trim()])
-      : [candidates];
+    const pick = (wordings) => OriginFillFuzzyMatch.pickOption(options, wordings, context);
+
+    let answers = many && many.length ? many : [candidates];
+    // "Python, SQL" as one saved answer
+    if (answers.length === 1 && !pick(answers[0]) && answers[0][0].includes(',')) {
+      answers = answers[0][0].split(',').map(a => [a.trim()]).filter(a => a[0]);
+    }
 
     const missing = [];
+    const matches = [];
     for (const wordings of answers) {
-      const match = OriginFillFuzzyMatch.pickOption(options, wordings);
-      if (!match) {
-        missing.push(wordings[0]);
-        continue;
-      }
-      if (!isChecked(match.el)) {
-        const result = await setCheckbox(match.el, true);
-        if (!result.success) missing.push(wordings[0]);
-      }
+      const match = pick(wordings);
+      if (match && (isChecked(match.el) || (await setCheckbox(match.el, true)).success)) matches.push(match);
+      else missing.push(wordings[0]);
     }
-
-    if (missing.length === answers.length) {
-      return { success: false, note: `No option matches "${missing[0]}" (options: ${options.map(o => o.text).join(', ')})` };
-    }
-    return { success: true, note: missing.length ? `Not found: ${missing.join(', ')}` : '' };
+    if (matches.length === 0) return { success: false, note: noOption(missing.join(', '), options) };
+    return { success: true, note: missing.length ? `Not in the list: ${missing.join(', ')}` : matches.map(matchNote).find(Boolean) || '' };
   }
 
   function isChecked(el) {
@@ -423,35 +499,53 @@ var OriginFillDom = (() => {
    * Select the <option> that best matches the value.
    * @param {HTMLSelectElement} select
    * @param {string|string[]} values - Value plus aliases, in priority order
-   * @param {{ allowOther?: boolean }} [options] - allowOther: pick "Other" / "Not listed" when
-   *   nothing matches (colleges and courses a form doesn't list)
+   * @param {{ allowOther?: boolean, fieldType?: string, place?: Object, many?: string[][] }} [context] -
+   *   allowOther: pick "Other" / "Not listed" when nothing matches (colleges and courses a form
+   *   doesn't list); many: several answers, all taken by a multi-select, else the first offered
    * @returns {Promise<{ success: boolean, note: string, usedOther?: boolean }>}
    */
-  async function selectNativeOption(select, values, { allowOther = false, fieldType } = {}) {
+  async function selectNativeOption(select, values, { allowOther = false, many, ...context } = {}) {
     const candidates = (Array.isArray(values) ? values : [values]).map(String);
+    const answers = many && many.length ? many : [candidates];
     const options = Array.from(select.options)
       .filter(o => !o.disabled && o.value !== '')
-      .map(o => ({ el: o, text: o.textContent.trim() }));
+      .map(o => ({ el: o, text: o.textContent.trim() || o.label }));
+    const found = answers.map(wordings => ({ wordings, match: OriginFillFuzzyMatch.pickOption(options, wordings, context) }));
+    const matches = found.filter(f => f.match).map(f => f.match);
 
-    const match = OriginFillFuzzyMatch.pickOption(options, candidates, { fieldType }) ||
-      (allowOther ? OriginFillFuzzyMatch.pickOtherOption(options) : null);
-    if (!match) return { success: false, note: `No option matches "${candidates[0]}"` };
+    if (select.multiple && matches.length) {
+      if (matches.some(m => !m.el.selected)) {
+        await commitSelect(select, () => matches.forEach(m => { m.el.selected = true; }));
+        if (matches.some(m => !m.el.selected)) return { success: false, note: 'Selection did not stick' };
+      }
+      const missing = found.filter(f => !f.match).map(f => f.wordings[0]);
+      return { success: true, note: missing.length ? `Not in the list: ${missing.join(', ')}` : '' };
+    }
+
+    const match = matches[0] || (allowOther ? OriginFillFuzzyMatch.pickOtherOption(options) : null);
+    if (!match) return { success: false, note: `No option matches "${answers[0][0]}"` };
     const usedOther = match.confidence === 'other';
-    const otherNote = `"${candidates[0]}" isn't in the list — chose "${match.text}"`;
-    if (select.value === match.el.value) return usedOther ? { success: true, usedOther, note: otherNote } : { success: true, note: '' };
+    const note = usedOther ? `"${answers[0][0]}" isn't in the list — chose "${match.text}"` : match.confidence === 'exact' ? '' : `Selected "${match.text}"`;
+    if (match.el.selected && select.value === match.el.value) return usedOther ? { success: true, usedOther, note } : { success: true, note: '' };
 
+    await commitSelect(select, () => {
+      setNativeValue(select, match.el.value);
+      // Options without values of their own
+      if (select.options[select.selectedIndex] !== match.el) match.el.selected = true;
+    });
+    if (!match.el.isConnected ? select.value !== match.el.value : !match.el.selected) return { success: false, note: 'Selection did not stick' };
+    return usedOther ? { success: true, usedOther, note } : { success: true, note };
+  }
+
+  /** Change what is selected in a native list the way picking an option does. */
+  async function commitSelect(select, change) {
     scrollIntoView(select);
     focus(select);
-    setNativeValue(select, match.el.value);
+    change();
     select.dispatchEvent(new Event('input', { bubbles: true }));
     select.dispatchEvent(new Event('change', { bubbles: true }));
     blur(select);
     await delay(30);
-
-    const ok = select.value === match.el.value;
-    if (!ok) return { success: false, note: 'Selection did not stick' };
-    if (usedOther) return { success: true, usedOther, note: otherNote };
-    return { success: true, note: match.confidence === 'exact' ? '' : `Selected "${match.text}"` };
   }
 
   // ─── Bug reports ───────────────────────────────────────────────
@@ -529,8 +623,21 @@ var OriginFillDom = (() => {
 
   // ─── Utility ───────────────────────────────────────────────────
 
-  function digitsOf(str) {
-    return String(str || '').replace(/\D/g, '');
+  /**
+   * Whether a page only changed how a value is written: "9876543210" → "98765-43210",
+   * "1200000" → "12,00,000". Not "12.5" → "125", nor "12 LPA" → "12".
+   */
+  function isReformatted(shown, typed) {
+    const parts = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}.]+/gu, '').replace(/\.(?!\d)|(?<!\d)\./g, '');
+    const a = parts(shown);
+    const b = parts(typed);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Dots between groups of digits ("555.123.4567") aren't decimals
+    const dots = (s) => (s.match(/\./g) || []).length;
+    const isNumber = (s) => /^\d+(\.\d+)?$/.test(s);
+    if (isNumber(a) && isNumber(b)) return Number(a) === Number(b);
+    return (dots(a) > 1 || dots(b) > 1) && a.replace(/\./g, '') === b.replace(/\./g, '');
   }
 
   // ─── Public API ─────────────────────────────────────────────────
@@ -538,6 +645,7 @@ var OriginFillDom = (() => {
     delay,
     waitFor,
     isVisible,
+    isInSight,
     getText,
     cleanLabel,
     scrollIntoView,
@@ -546,13 +654,16 @@ var OriginFillDom = (() => {
     click,
     pressKey,
     typeText,
+    searchText,
     setNativeValue,
+    isReformatted,
     fillText,
     fillRichText,
     setCheckbox,
     chooseRadio,
     chooseCheckboxes,
     selectNativeOption,
+    commitSelect,
     sketch,
     deepQueryAll,
     base64ToFile,

@@ -1,7 +1,8 @@
 /**
  * OriginFill — AES-256-GCM Encryption Module
  * Uses Web Crypto API for all cryptographic operations.
- * Default: auto-generated key stored in chrome.storage.session.
+ * Default: a key generated on install, kept in the extension's own storage (web pages and
+ * content scripts never get it).
  * Optional: user-defined passphrase via PBKDF2 key derivation.
  *
  * @license AGPL-3.0
@@ -11,8 +12,14 @@
 var OriginFillEncryption = (() => {
   'use strict';
 
-  /** @type {CryptoKey|null} Cached encryption key for this session */
+  /** @type {CryptoKey|null} The key in use */
   let _cachedKey = null;
+
+  /** @type {string} The key's own bytes, to notice when the stored key is another one */
+  let _cachedSecret = '';
+
+  /** @type {Promise<CryptoKey>|null} The key, while it's being loaded or created */
+  let _loading = null;
 
   // ─── Utility: Convert between ArrayBuffer and Base64 ──────────
 
@@ -62,7 +69,7 @@ var OriginFillEncryption = (() => {
   async function generateKey() {
     return crypto.subtle.generateKey(
       { name: OriginFillCrypto.ALGORITHM, length: OriginFillCrypto.KEY_LENGTH },
-      true,  // extractable — needed to store in chrome.storage.session
+      true,  // extractable — needed to store it
       OriginFillCrypto.KEY_USAGE
     );
   }
@@ -122,96 +129,73 @@ var OriginFillEncryption = (() => {
     );
   }
 
+  const KEY = OriginFillStorageKeys.ENCRYPTION_KEY;
+
   /**
-   * Initialize the encryption key for this session.
-   * Strategy:
-   *   1. Check in-memory cache
-   *   2. Check chrome.storage.session (persists across popup opens, cleared on browser close)
-   *   3. Check chrome.storage.local for exported key (auto-generated mode)
-   *   4. Generate new key if none found (first install)
+   * Run a task while no other part of the extension (worker, popup, settings page) runs one
+   * with the same name.
+   * @param {string} name
+   * @param {() => Promise<any>} task
+   * @returns {Promise<any>}
+   */
+  function oneAtATime(name, task) {
+    const locks = typeof navigator !== 'undefined' && navigator.locks;
+    return locks ? locks.request(name, task) : Promise.resolve().then(task);
+  }
+
+  /**
+   * The key everything is encrypted with: the stored one, or a new one on a fresh install.
+   * On install the worker and the settings page both ask for it at once; they have to end up
+   * with the same key, or what one saves the other can never open.
    *
    * @param {string} [passphrase] - Optional user passphrase (advanced mode)
    * @returns {Promise<CryptoKey>}
    */
-  async function initializeKey(passphrase) {
-    // 1. Return cached key if available
-    if (_cachedKey) {
-      return _cachedKey;
+  function initializeKey(passphrase) {
+    if (_cachedKey) return Promise.resolve(_cachedKey);
+    if (!_loading) {
+      _loading = oneAtATime('originfill-encryption-key', () => loadOrCreateKey(passphrase))
+        .finally(() => { _loading = null; });
     }
+    return _loading;
+  }
 
-    try {
-      // 2. Check chrome.storage.session for session-cached key
-      const sessionData = await chrome.storage.session.get(OriginFillStorageKeys.ENCRYPTION_KEY);
-      if (sessionData[OriginFillStorageKeys.ENCRYPTION_KEY]) {
-        const jwk = sessionData[OriginFillStorageKeys.ENCRYPTION_KEY];
-        _cachedKey = await importKey(jwk);
-        OriginFillLogger.info('Encryption key loaded from session storage');
-        return _cachedKey;
-      }
-    } catch (e) {
-      // chrome.storage.session might not be available in all contexts
-      OriginFillLogger.debug('Session storage not available, trying local storage');
-    }
-
-    // 3. If passphrase mode, derive from passphrase
+  async function loadOrCreateKey(passphrase) {
     if (passphrase) {
-      const localData = await chrome.storage.local.get('originfill_enc_salt');
-      let salt;
-
-      if (localData.originfill_enc_salt) {
-        salt = new Uint8Array(base64ToBuffer(localData.originfill_enc_salt));
-      } else {
-        // Generate and store new salt
-        salt = getRandomBytes(OriginFillCrypto.SALT_LENGTH);
-        await chrome.storage.local.set({
-          originfill_enc_salt: bufferToBase64(salt.buffer)
-        });
-      }
-
-      _cachedKey = await deriveKeyFromPassphrase(passphrase, salt);
-      OriginFillLogger.info('Encryption key derived from passphrase');
-      // Don't store derived keys — passphrase re-derives them
-      return _cachedKey;
+      _cachedKey = await deriveKeyFromPassphrase(passphrase, await passphraseSalt());
+      return _cachedKey; // Not stored: the passphrase gives it again
     }
 
-    // 4. Check chrome.storage.local for auto-generated key
-    const localData = await chrome.storage.local.get(OriginFillStorageKeys.ENCRYPTION_KEY);
-    if (localData[OriginFillStorageKeys.ENCRYPTION_KEY]) {
-      const jwk = localData[OriginFillStorageKeys.ENCRYPTION_KEY];
-      _cachedKey = await importKey(jwk);
-
-      // Cache in session storage for faster access
-      try {
-        await chrome.storage.session.set({
-          [OriginFillStorageKeys.ENCRYPTION_KEY]: jwk
-        });
-      } catch (e) {
-        // Session storage not available in all contexts
-      }
-
-      OriginFillLogger.info('Encryption key loaded from local storage');
-      return _cachedKey;
+    let jwk = await storedKey();
+    if (!jwk) {
+      jwk = await exportKey(await generateKey());
+      await chrome.storage.local.set({ [KEY]: jwk });
+      OriginFillLogger.success('New encryption key generated and stored');
     }
+    return useKey(jwk);
+  }
 
-    // 5. First install — generate new key
-    _cachedKey = await generateKey();
-    const jwk = await exportKey(_cachedKey);
-
-    // Store in both local (persistent) and session (fast access)
-    await chrome.storage.local.set({
-      [OriginFillStorageKeys.ENCRYPTION_KEY]: jwk
-    });
-
-    try {
-      await chrome.storage.session.set({
-        [OriginFillStorageKeys.ENCRYPTION_KEY]: jwk
-      });
-    } catch (e) {
-      // Session storage not available in all contexts
-    }
-
-    OriginFillLogger.success('New encryption key generated and stored');
+  async function useKey(jwk) {
+    _cachedKey = await importKey(jwk);
+    _cachedSecret = jwk.k;
     return _cachedKey;
+  }
+
+  /** The key in storage. Early versions also kept a copy for the browser session. */
+  async function storedKey() {
+    const { [KEY]: local } = await chrome.storage.local.get(KEY);
+    if (local) return local;
+    const { [KEY]: session } = await chrome.storage.session.get(KEY).catch(() => ({}));
+    if (session) await chrome.storage.local.set({ [KEY]: session });
+    return session || null;
+  }
+
+  async function passphraseSalt() {
+    const { originfill_enc_salt: stored } = await chrome.storage.local.get('originfill_enc_salt');
+    if (stored) return new Uint8Array(base64ToBuffer(stored));
+    const salt = getRandomBytes(OriginFillCrypto.SALT_LENGTH);
+    await chrome.storage.local.set({ originfill_enc_salt: bufferToBase64(salt.buffer) });
+    return salt;
   }
 
   // ─── Encrypt / Decrypt ─────────────────────────────────────────
@@ -246,19 +230,20 @@ var OriginFillEncryption = (() => {
    * @returns {Promise<string>} Decrypted plaintext
    */
   async function decrypt(encryptedBase64) {
-    const key = await initializeKey();
-
     const { iv, ct } = JSON.parse(atob(encryptedBase64));
-    const ivBuffer = new Uint8Array(base64ToBuffer(iv));
-    const ctBuffer = base64ToBuffer(ct);
+    const open = async (key) => new TextDecoder().decode(await crypto.subtle.decrypt(
+      { name: OriginFillCrypto.ALGORITHM, iv: new Uint8Array(base64ToBuffer(iv)) }, key, base64ToBuffer(ct)
+    ));
 
-    const decryptedBuffer = await crypto.subtle.decrypt(
-      { name: OriginFillCrypto.ALGORITHM, iv: ivBuffer },
-      key,
-      ctBuffer
-    );
-
-    return new TextDecoder().decode(decryptedBuffer);
+    const key = await initializeKey();
+    try {
+      return await open(key);
+    } catch (error) {
+      // This page may hold a key that isn't the stored one (any more)
+      const jwk = _cachedSecret ? await storedKey() : null;
+      if (!jwk || jwk.k === _cachedSecret) throw error;
+      return open(await useKey(jwk));
+    }
   }
 
   /**
@@ -280,56 +265,6 @@ var OriginFillEncryption = (() => {
     return JSON.parse(json);
   }
 
-  // ─── Key Rotation ──────────────────────────────────────────────
-
-  /**
-   * Rotate the encryption key. Re-encrypts all stored data with a new key.
-   * @param {Function} getAllData - Async function that returns all decrypted data
-   * @param {Function} saveAllData - Async function that saves re-encrypted data
-   * @returns {Promise<void>}
-   */
-  async function rotateKey(getAllData, saveAllData) {
-    OriginFillLogger.info('Starting key rotation...');
-
-    // 1. Decrypt all data with current key
-    const allData = await getAllData();
-
-    // 2. Generate new key
-    _cachedKey = await generateKey();
-    const jwk = await exportKey(_cachedKey);
-
-    // 3. Store new key
-    await chrome.storage.local.set({
-      [OriginFillStorageKeys.ENCRYPTION_KEY]: jwk
-    });
-
-    try {
-      await chrome.storage.session.set({
-        [OriginFillStorageKeys.ENCRYPTION_KEY]: jwk
-      });
-    } catch (e) { /* session storage not available */ }
-
-    // 4. Re-encrypt and save all data with new key
-    await saveAllData(allData);
-
-    OriginFillLogger.success('Key rotation complete');
-  }
-
-  /**
-   * Clear the cached key (for logout / lock scenarios).
-   */
-  function clearCachedKey() {
-    _cachedKey = null;
-  }
-
-  /**
-   * Check if encryption is initialized and ready.
-   * @returns {boolean}
-   */
-  function isReady() {
-    return _cachedKey !== null;
-  }
-
   // ─── Public API ─────────────────────────────────────────────────
   return Object.freeze({
     initializeKey,
@@ -337,9 +272,7 @@ var OriginFillEncryption = (() => {
     decrypt,
     encryptObject,
     decryptObject,
-    rotateKey,
-    clearCachedKey,
-    isReady,
+    oneAtATime,
     // Exposed for testing
     _test: {
       bufferToBase64,
