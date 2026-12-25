@@ -69,6 +69,7 @@
     <div class="row"><label for="noticeText">Notice period (in months)</label><input type="text" id="noticeText"></div>
     <div class="row"><label for="cgpa">CGPA</label><input type="number" step="0.01" id="cgpa"></div>
     <div class="row"><span>₹</span> <label for="digitsOnly">Expected salary (digits only)</label><input type="text" id="digitsOnly"></div>
+    <div class="row"><label for="lettersDropped">Desired pay</label><input type="text" id="lettersDropped"></div>
 
     <!-- Education, two entries in one block -->
     <h3>Education</h3>
@@ -155,7 +156,7 @@
       document.querySelector('[name=shift]').checked = b.textContent === 'Yes';
     }));
     // A box that throws away everything but digits as you type
-    document.getElementById('digitsOnly').addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, ''); });
+    ['digitsOnly', 'lettersDropped'].forEach(id => document.getElementById(id).addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, ''); }));
     // Suggests addresses while you type; what isn't picked is thrown away
     const place = document.getElementById('place');
     const places = document.getElementById('places');

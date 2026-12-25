@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "OriginFill — Job Application Autofill",
   "short_name": "OriginFill",
-  "version": "1.6.0",
+  "version": "1.8.0",
   "description": "Fill job applications in one click on Workday, Greenhouse, Lever, Ashby, SmartRecruiters, Workable, iCIMS, Taleo and more: contact details, work history, education, skills, résumé and common questions.",
   "author": "CharyWorld",
   "minimum_chrome_version": "111",
@@ -42,6 +42,7 @@
         "*://*.sapsf.com/*",
         "*://*.sapsf.eu/*",
         "*://*.oraclecloud.com/hcmUI/CandidateExperience/*",
+        "*://careers.oracle.com/*",
         "*://*.jobvite.com/*",
         "*://*.bamboohr.com/careers*",
         "*://*.bamboohr.com/jobs/*",
@@ -65,6 +66,7 @@
         "*://*.keka.com/careers*",
         "*://smartapply.indeed.com/*",
         "*://*.naukri.com/*",
+        "*://*.myamcat.com/*",
         "*://*.internshala.com/*"
       ],
       "js": [
@@ -79,6 +81,12 @@
         "utils/faq.js",
         "content/portals/workday.js",
         "content/portals/lists.js",
+        "content/portals/tags.js",
+        "content/portals/tables.js",
+        "content/portals/calendar.js",
+        "content/portals/entries.js",
+        "content/portals/turns.js",
+        "content/portals/oracle.js",
         "content/portals/generic.js",
         "content/detector.js",
         "content/filler.js",
@@ -113,6 +121,7 @@
     "*://*.sapsf.com/*",
     "*://*.sapsf.eu/*",
     "*://*.oraclecloud.com/*",
+    "*://careers.oracle.com/*",
     "*://*.jobvite.com/*",
     "*://*.bamboohr.com/*",
     "*://*.recruitee.com/*",
@@ -135,6 +144,7 @@
     "*://*.keka.com/*",
     "*://smartapply.indeed.com/*",
     "*://*.naukri.com/*",
+    "*://*.myamcat.com/*",
     "*://*.internshala.com/*"
   ],
   "optional_host_permissions": [

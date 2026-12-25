@@ -82,6 +82,8 @@ const HANDLERS = {
   },
   [OriginFillMessages.FIND_ANSWERS]: async (data, sender) => ({ copy: await OriginFillRecovery.find(pageOf(data, sender)) }),
   [OriginFillMessages.KEEP_ANSWERS]: (data, sender) => OriginFillRecovery.keepRest(pageOf(data, sender), data.fields),
+  [OriginFillMessages.KEEP_TURNS]: (data, sender) => saveTurns(sender.tab?.id, pageOf(data, sender).url, data.turns),
+  [OriginFillMessages.FIND_TURNS]: async (data, sender) => ({ turns: (await loadTurns(sender.tab?.id))[pageOf(data, sender).url] || null }),
   [OriginFillMessages.APPLICATION_SENT]: (data, sender) => OriginFillRecovery.clearApplication(pageOf(data, sender).url, sender.tab?.id),
   [OriginFillMessages.SESSION_TIMEOUT]: (data, sender) => handleSessionTimeout({ ...data, url: pageOf(data, sender).url }),
 
@@ -318,8 +320,32 @@ async function loadLastReport(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(`lastReport_${tabId}`).catch(() => {});
+  chrome.storage.session.remove([`lastReport_${tabId}`, `turns_${tabId}`]).catch(() => {});
 });
+
+// ─── Forms With Room for One Job or School ───────────────────────
+
+const MAX_TURNS = 20; // Addresses per tab
+
+/** Which entries went in at each address of a tab, for forms that are saved on a page of their own. */
+async function loadTurns(tabId) {
+  if (!tabId) return {};
+  const key = `turns_${tabId}`;
+  const result = await chrome.storage.session.get(key);
+  return result[key] || {};
+}
+
+/** @param {Object|null} turns - null forgets them all: the application was sent */
+async function saveTurns(tabId, url, turns) {
+  if (!tabId) return;
+  if (!turns) {
+    await chrome.storage.session.remove(`turns_${tabId}`);
+    return;
+  }
+  const { [url]: before, ...others } = await loadTurns(tabId);
+  const kept = Object.entries(others).slice(1 - MAX_TURNS);
+  await chrome.storage.session.set({ [`turns_${tabId}`]: Object.fromEntries([...kept, [url, turns]]) }).catch(() => {});
+}
 
 // ─── Badge Management ────────────────────────────────────────────
 

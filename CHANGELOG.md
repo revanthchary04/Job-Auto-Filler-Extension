@@ -1,5 +1,89 @@
 # Changelog
 
+## 1.8.0
+
+### One at a time, as many as you have
+Many forms have room for one job, one school or one skill, and only then for the next. OriginFill now puts in all of yours, one after another, on every site and not only on Workday and Oracle. It knows these ways to add one more:
+
+- a button that puts another block of boxes on the page ("Add another", "Add row", or only a **+**)
+- a small form or a pop-up with a **Save** of its own
+- boxes that stay where they are, with an **Add** button that moves what they hold into a list or a table
+- "Do you have another one to add?" **Yes** / **No**
+- a tab, a folded block or a page of its own for each entry
+- "How many companies have you worked for?", which decides how many blocks there are
+- skills one by one: with Enter, with an **Add** button, picked from suggestions, or with commas
+
+**Room for one only.** Some pages hold a single job or school, and only you can save it. The report then says which one went in and has a button for each of the others. Save it on the page and press ⚡ again: the next one goes in.
+
+If there isn't room for all of them, or one lacks something the form insists on, the report names it. An entry you had open yourself is completed first, and a second press adds nothing twice.
+
+### Zoho Recruit, AMCAT and Oracle
+- **Zoho Recruit.** Its forms put the names to the left of the boxes, and 1.7.0 left most of them empty. Now your title and name, dial code and number, address, skills and every school and job go in.
+- **AMCAT** (myamcat.com, where Concentrix takes applications) is new. Your father's name goes into its three boxes, only the Indian ones of your languages into the box that asks for those, and each job is added with its "Add experience" question.
+- **Oracle Recruiting.** Two degrees in the same subject at colleges Oracle only knows as "Other" look alike in its list, and the second one wasn't added. OriginFill now opens such an entry to see which one it is. Skills saved as one entry ("HTML, CSS, JavaScript") are added one by one.
+
+### Forms laid out in tables
+Older portals and college forms often have no labels, only tables, and 1.7.0 filled almost nothing there. OriginFill now reads:
+
+- headings over the columns ("Company | Designation | From | To"), also "Period" over "From" and "To", headings in a part of their own, and rows drawn without a table
+- names at the start of the rows: "10th", "12th", "Graduation" and "Post Graduation", or "Current employer" beside "Previous employer"
+- names beside or above the boxes, also when they're only text ("First name [ ] Last name [ ]")
+- "Yes" and "No" over two columns of buttons, and choices without a label
+
+Tables about referees, family, projects and trainings are left to you.
+
+### Fixed: wrong answers
+- **CGPA and percentage.** On a form that asks for both, the second box got the grade of your next school, and the year of passing after it too. Both are now about the same school, and the one your profile doesn't have stays empty.
+- **"Skill 1", "Skill 2", "Skill 3"** each got your whole list. Now it's one skill in each, and one language, one certificate.
+- **Names of others.** Your own name went under "Reporting manager's name" and "Referred by", and into the three boxes of "Father's name". The first two are left to you, and your father's name comes from your common answers.
+- **"Board/University"** beside your college got the name of your next school. It now gets the university itself, or stays empty.
+- **"Reason for leaving"** of an earlier job got your reason for looking for a new one, and "Total marks" your percentage. Both are left to you.
+- **"Current CTC (digits only)"** was typed as "6,50,000 INR". It's now `650000`.
+- **Dates and months.** A job from January 2023 to June 2024 counted as 1 year and 5 months; it's 6. When a form wants a full date, an end in June 2024 is now the 30th, not the 1st (still marked **Review**).
+- **Phone numbers** beside a list of country codes are typed without spaces.
+
+### Fills more
+- Calendars that open in a pop-up, a beginning and an end in four lists or two boxes under one name ("Duration"), and both in one box ("Jul 2024 – Present").
+- Joining and relieving dates, "Present address", "Currently pursuing", "Do you have work experience?", and how many companies or degrees you have (worked out from your profile, marked **Review**).
+- New common questions: mother's name, current in-hand salary per month, and whether you have a UAN / EPF account.
+- Aadhaar, PAN and UAN numbers and the letters in a picture are never filled in. They're now listed in the report, so you don't miss them.
+- The report no longer asks for an answer you've already typed on the page.
+
+### Tested
+- 1,765 unit tests, and 561 checks in a real browser, where the real extension fills copies of application forms.
+- Real forms on Zoho Recruit, AMCAT, Oracle Recruiting, Keka, Workable, Greenhouse and Breezy HR were filled in a test browser that was cut off from the sites, with a made-up person's details, so nothing was sent. None of them has been tried with a real application yet.
+- On live forms of ten platforms, a read-only dry run gave the same plan for every field as 1.7.0, except that jobs and schools are now added on Workable and Breezy HR.
+
+## 1.7.0
+
+### Oracle Recruiting
+The application form of careers.oracle.com, which many other companies use for their own jobs too, is now filled on every step.
+
+- **Contact information and address.** The ⚡ button now appears on careers.oracle.com by itself. Name, title, phone number with its country code, and the whole address are filled in, also when the form starts with another country and draws the address anew once yours is picked.
+- **Jobs, schools and skills are added for you**, one after another: OriginFill opens the form of each entry, fills it and keeps it with the form's own **Add** button. A second press adds nothing twice.
+  - Entries Oracle read from your résumé are recognised, and what they lack is filled in.
+  - An entry that lacks something the form insists on stays open for you, and the report says what.
+  - If the list holds a job or school that isn't in your profile, nothing is added there and you're told: it may be one of yours in other words.
+  - The optional list of licences and certificates is left to you.
+- **Later steps.** The earliest start date comes from your notice period, "Link 1" and "Link 2" get your LinkedIn, GitHub and website, and the résumé is attached.
+
+### Fixed: wrong answers
+- **Experience in years and months.** "Total experience (Years)" and "Total experience (Months)" both got a 3 when you have 3 years. Now it's 3 and 0, and "3.5 years" is 3 and 6.
+- **References and emergency contacts.** Boxes like "First name" and "Phone" under such a heading got your own details. They're left to you now.
+- **Your signature.** "Full name" under "Signature" was filled in like any other name, which signs the statement above it. It's left to you now, unless you save an answer for it.
+- **Your degree.** With both "BE - Bachelor of Engineering" and "BT - Bachelor of Technology" in the list, B.Tech became the first one.
+- **A date in three lists.** For "Earliest start date", a notice period of 30 days was picked as day 30. It's now the date in 30 days, marked **Review**.
+- **The country a site starts with.** With *Auto-fill each new page* on, or *Replace values already in a field* off, a preset "+1" stayed beside your Indian number, and "United States" above your Indian address. Both are set to yours while the boxes they belong to are empty, unless you picked them yourself.
+
+### Fills more
+- Lists called only "Title" (Mr., Ms., Dr.…), "Employer city", "School country" and the like, and "Graduated", going by your end date (marked **Review**).
+- Lists that close again because the page moves the cursor are opened once more, and boxes a form empties after they were filled are filled again, or reported.
+
+### Tested
+- 1,462 unit tests, and 400 checks in a real browser, where the real extension fills copies of application forms.
+- The real form of careers.oracle.com was filled step by step in a test browser that was cut off from Oracle, so nothing was sent. It hasn't been tried with a real application there, nor on other companies' Oracle forms.
+- On live forms of ten other platforms, a read-only dry run gave the same plan for every field as 1.6.0.
+
 ## 1.6.0
 
 This version is about not giving wrong answers. OriginFill now works out what a question asks before it answers, and leaves the ones it isn't sure about to you. The examples under "Fixed" are mistakes 1.5.0 really made.

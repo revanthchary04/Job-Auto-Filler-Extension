@@ -734,7 +734,7 @@ var OriginFillWorkday = (() => {
       const date = isDate ? OriginFillFieldMapper.parseDate(value, order) : null;
       if (date && !date.current) {
         const yearOnly = /^edu/.test(field.fieldType || '') && !OriginFillFormats.hasDateFormat(el) && !/\b(date|month)\b/i.test(field.label) ? 'year' : null;
-        ({ text, note } = OriginFillFormats.dateFor(el, date, { order, part: OriginFillFormats.datePart(field.label) || yearOnly }));
+        ({ text, note } = OriginFillFormats.dateFor(el, date, { order, part: OriginFillFormats.datePart(field.label) || yearOnly, ends: OriginFillFieldMapper.isEnd(field) }));
       } else if (field.fieldType !== 'phone' && (OriginFillFormats.wantsNumber(el) || OriginFillFormats.namesUnit(field.label)) && !/^\s*\d+(\.\d+)?\s*$/.test(text)) {
         const number = OriginFillFormats.numberFor(text, field.label);
         if (number) ({ text, note } = number);

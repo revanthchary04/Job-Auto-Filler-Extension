@@ -15,6 +15,11 @@ describe('questions in Settings', () => {
     expect(ids).not.toContain('skillExperience');
   });
 
+  test.each(FAQ.CATALOG.map(entry => [entry.id, entry]))('%s has a box or a list to answer in', (_, entry) => {
+    if (entry.choices) expect(Object.keys(entry.choices).length).toBeGreaterThan(0);
+    else expect([entry.type, typeof entry.placeholder]).toEqual(['text', 'string']);
+  });
+
   it('names the person\'s own country once it is known', () => {
     expect(asked({}, 'authorizedToWork')).toEqual([['authorizedToWork', 'Are you legally authorized to work in your own country?']]);
     expect(asked({ personal: { country: 'India' } }, 'authorizedToWork')).toEqual([['authorizedToWork', 'Are you legally authorized to work in India?']]);

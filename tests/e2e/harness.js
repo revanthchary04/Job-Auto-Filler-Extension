@@ -23,7 +23,8 @@ const HOSTS = Object.freeze({
   yello: 'eyglobal.yello.co',
   modern: 'jobs.ashbyhq.com',
   greenhouse: 'job-boards.greenhouse.io',
-  tricky: 'bharat.zohorecruit.in'
+  tricky: 'bharat.zohorecruit.in',
+  oracle: 'careers.oracle.com'
 });
 const WORKDAY_APPLY = `https://${HOSTS.workday}/en-US/External/job/Austin-TX/Software-Engineer_JR123/apply/applyManually`;
 
@@ -135,7 +136,8 @@ async function serveMocks(context, extraPages) {
     [HOSTS.yello]: path.join(__dirname, 'yello-form.html'),
     [HOSTS.modern]: path.join(__dirname, 'modern-form.html'),
     [HOSTS.greenhouse]: path.join(GREENHOUSE_DIR, 'index.html'),
-    [HOSTS.tricky]: path.join(__dirname, 'tricky-form.html')
+    [HOSTS.tricky]: path.join(__dirname, 'tricky-form.html'),
+    [HOSTS.oracle]: path.join(__dirname, 'oracle-form.html')
   };
 
   await context.route(url => /^https?:$/.test(url.protocol), async (route) => {
@@ -348,6 +350,9 @@ async function start(log, { sites = ['*://*.acme-careers.com/*'] } = {}) {
   // Onboarding opens Settings on install
   for (let i = 0; i < 40 && !context.pages().some(p => p.url().includes('/settings/settings.html')); i++) await new Promise(r => setTimeout(r, 100));
   const onboarded = context.pages().some(p => p.url().includes('/settings/settings.html'));
+  // It stores an empty first profile, which must not land on top of the test's own
+  const isSetUp = () => sw.evaluate(async () => (await chrome.storage.local.get('originfill_first_run')).originfill_first_run === false);
+  for (let i = 0; onboarded && i < 80 && !(await isSetUp()); i++) await new Promise(r => setTimeout(r, 100));
 
   const useProfile = (profile) => sw.evaluate(async (p) => { await chrome.storage.local.set({ originfill_profiles: [p] }); }, profile);
   const useSettings = (changes) => sw.evaluate(async (c) => {

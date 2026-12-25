@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<!--
+  A form with room for one school or job that only the person can save: OriginFill must not press
+  "Save and continue", and nothing on the page shows what was saved. Once saved, the boxes come
+  back empty for the next one.
+
+  ?at=page   each form is a page of its own: saving leads to another page, with a link back
+  ?at=here   the form stays, and saving empties it
+  ?once=1    asks for the highest school only, on the same page as the person's details
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Job application — Acme Careers</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 640px; margin: 24px auto; }
+  .row { margin: 12px 0; }
+  .row label { display: block; font-weight: 600; }
+  input { width: 100%; padding: 8px; box-sizing: border-box; }
+  input[type="checkbox"] { width: auto; }
+</style>
+</head>
+<body>
+<main></main>
+<script>
+  const query = new URLSearchParams(location.search);
+  const step = { school: 'schools', experience: 'jobs' }[location.pathname.split('/').pop()];
+  const main = document.querySelector('main');
+  const saved = JSON.parse(sessionStorage.getItem('acme') || '{"schools":[],"jobs":[]}');
+  const row = (id, label, attributes = 'type="text"') => `<div class="row"><label for="${id}">${label}</label><input id="${id}" name="${id}" ${attributes}></div>`;
+
+  const FORMS = {
+    schools: {
+      title: 'Education',
+      boxes: row('school', 'School or university *', 'type="text" required') + row('degree', 'Degree *', 'type="text" required') + row('subject', 'Field of study') +
+        row('from', 'Start date', 'type="month"') + row('to', 'End date', 'type="month"') + row('grade', 'CGPA')
+    },
+    jobs: {
+      title: 'Work experience',
+      boxes: row('company', 'Company *', 'type="text" required') + row('title', 'Job title *', 'type="text" required') + row('start', 'Start date', 'type="month"') +
+        '<div class="row"><label><input type="checkbox" id="present"> I currently work here</label></div>' + row('end', 'End date', 'type="month"')
+    }
+  };
+  const formFor = (kind) => `<section><h2>${FORMS[kind].title}</h2><form data-kind="${kind}">${FORMS[kind].boxes}<button type="submit">Save and continue</button></form></section>`;
+  const you = `<section><h2>Your details</h2>${row('first', 'First name *')}${row('last', 'Last name *')}${row('mail', 'Email *', 'type="email"')}${row('phone', 'Phone', 'type="tel"')}</section>`;
+
+  const at = query.get('at');
+  if (query.get('once')) {
+    main.innerHTML = `<h1>Apply for Software Engineer</h1>${you}
+      <section><h2>Education</h2>${row('school', 'College name')}${row('degree', 'Highest degree')}${row('grade', 'CGPA')}</section>
+      <section><h2>Work</h2>${row('company', 'Current company')}${row('title', 'Current job title')}${row('start', 'Working there since')}</section>`;
+  } else if (at === 'here') {
+    main.innerHTML = `<h1>Apply for Software Engineer</h1>${you}${formFor('schools')}${formFor('jobs')}<p id="count"></p>`;
+  } else if (FORMS[step]) {
+    main.innerHTML = `<h1>Apply for Software Engineer</h1>${formFor(step)}`;
+  } else {
+    main.innerHTML = `<h1>Apply for Software Engineer</h1>${you}<p id="count">Saved: ${saved.schools.length} schools, ${saved.jobs.length} jobs</p>
+      <a id="toSchools" href="school?at=page">Tell us about a school</a> <a id="toJobs" href="experience?at=page">Tell us about a job</a>`;
+  }
+
+  const boxes = () => Array.from(document.querySelectorAll('main input'));
+  const valueOf = (box) => (box.type === 'checkbox' ? box.checked : box.value);
+  const present = document.querySelector('#present');
+  const showEnd = () => { if (present) document.querySelector('#end').closest('.row').hidden = present.checked; };
+  if (present) present.addEventListener('change', showEnd);
+
+  document.querySelectorAll('form').forEach(form => form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    saved[form.dataset.kind].push(Object.fromEntries(boxes().filter(box => form.contains(box)).map(box => [box.id, valueOf(box)])));
+    sessionStorage.setItem('acme', JSON.stringify(saved));
+    if (at === 'page') {
+      location.assign('apply?at=page');
+      return;
+    }
+    form.reset();
+    showEnd();
+    document.querySelector('#count').textContent = 'Saved';
+  }));
+
+  Object.defineProperty(window, '__mockState', { get: () => ({ ...saved, now: Object.fromEntries(boxes().map(box => [box.id, valueOf(box)])) }) });
+</script>
+</body>
+</html>

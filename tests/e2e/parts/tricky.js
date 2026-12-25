@@ -65,7 +65,8 @@ module.exports = async (t) => {
   t.check('a question that only mentions your role stays open', v.tools, '');
   t.check('where you saw the job, not your own website', v.foundOn, 'LinkedIn');
   t.check('certifications from Settings', v.certs, 'AWS Solutions Architect, PMP');
-  t.check('a box that drops letters: not passed off as fine', [v.digitsOnly, row('Expected salary (digits only)').status], ['18', 'attention']);
+  t.check('"digits only" gets the whole amount, to be checked', [v.digitsOnly, row('Expected salary (digits only)').status], ['1800000', 'attention']);
+  t.check('a box that drops letters: not passed off as fine', [v.lettersDropped, row('Desired pay').status], ['18', 'attention']);
 
   t.check('first school', [v.s1, v.d1, v.s1fm, v.s1fy, v.s1tm, v.s1ty], ['IIT Bombay', 'M.Tech', 'July', '2020', 'May', '2022']);
   t.check('second school keeps its own years; unknown months stay empty', [v.s2, v.d2, v.s2fm, v.s2fy, v.s2tm, v.s2ty], ['JNTU Hyderabad', 'B.Tech', '', '2016', '', '2020']);

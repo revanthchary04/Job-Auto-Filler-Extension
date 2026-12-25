@@ -84,7 +84,7 @@ var OriginFillDetector = (() => {
   function looksLikeApplication() {
     const controls = OriginFillDom.deepQueryAll(document, 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), select, textarea')
       .filter(el => !el.closest('#originfill-panel-host') && (el.type === 'file' || isVisible(el)) && !OriginFillGeneric.isOutsideForm(el));
-    if (controls.length === 0) return false;
+    if (controls.length === 0 && OriginFillOracle.findLists().length === 0 && OriginFillEntries.findAdds().length === 0) return false;
 
     const url = window.location.href;
     try {
@@ -351,12 +351,26 @@ var OriginFillDetector = (() => {
    * @returns {string}
    */
   function getInputLabel(input) {
-    // "✱" and "∗" are required markers too (Lever)
-    const clean = (text) => (text || '')
-      .replace(/[*✱∗]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .replace(/[\s:]+$/, '')
-      .trim();
+    const own = ownLabel(input);
+    if (own && !JOINS.test(own)) return own;
+    const hint = clean(input.placeholder || '');
+    if (hint && !IS_EXAMPLE.test(hint)) return hint;
+    const row = rowLabelOf(input);
+    return (row && clean(shownText(row, '', MARKER)).slice(0, 200)) || OriginFillTables.besideOf(input) || own || hint;
+  }
+
+  // "✱" and "∗" are required markers too (Lever)
+  const clean = (text) => (text || '')
+    .replace(/[*✱∗]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/[\s:]+$/, '')
+    .trim();
+
+  /** A placeholder that shows what to type, not what is asked: "e.g. 98765…", "Select", "DD/MM/YYYY". */
+  const IS_EXAMPLE = /^(?:(?:e\.?\s?g|ex)\b.*|for\s+example\b.*|search\b.*|(?:please\s+)?(?:enter|type|write|select|choose|pick)(?:\s+(?:here|text|an?\s+(?:option|value)|(?:your|an)\s+answer|one|value|option|details))?[\s.…]*|[dmy]{2,4}\b.*|[\W\d]+|your\s+answer)$/i;
+
+  /** The label a box has for itself. */
+  function ownLabel(input) {
     // Labels can sit inside a shadow root along with their input (web components)
     const root = input.getRootNode && input.getRootNode().querySelector ? input.getRootNode() : document;
 
@@ -368,7 +382,7 @@ var OriginFillDetector = (() => {
 
     // The <label> of an upload usually is its button ("Choose file"); its name says what for
     if (input.type === 'file') {
-      const name = namedBy() || uploadName(input, root, clean);
+      const name = namedBy() || uploadName(input, root);
       if (name) return name;
     }
 
@@ -409,19 +423,20 @@ var OriginFillDetector = (() => {
       if (label && !label.contains(input) && clean(writtenText(label))) return clean(writtenText(label));
     }
 
-    // 7. Text in the smallest container that holds only this input:
-    //    <div class="control-group"><label>Legal First Name</label><div><input></div></div>
-    const nearby = nearbyText(input, clean);
-    if (nearby) return nearby;
+    // 7. The heading of its column in a table, with the start of its row: "12th – Percentage"
+    const cell = OriginFillTables.placeOf(input);
+    const heading = cell && cell.isHeaded ? cell.label : '';
+    if (heading && !/^(checkbox|radio)$/.test(input.type)) return heading;
 
-    // 8. Placeholder
-    return clean(input.placeholder || '');
+    // 8. Text in the smallest container that holds only this input:
+    //    <div class="control-group"><label>Legal First Name</label><div><input></div></div>
+    return nearbyText(input) || heading;
   }
 
   const UPLOAD_BUTTON = /^(attach|upload|choose|browse|select|add|drop)(\s+(an?|your|or\s+drop))?(\s+(files?|documents?|attachments?))?(\s+here)?[\s.…]*$/i;
 
   /** What an upload is for when its label is only the button's ("Attach"): its group's name or its id. */
-  function uploadName(input, root, clean) {
+  function uploadName(input, root) {
     const own = Array.from(input.id ? root.querySelectorAll(`label[for="${CSS.escape(input.id)}"]`) : []).concat(input.closest('label') || []);
     if (own.length === 0 || !own.every(label => UPLOAD_BUTTON.test(clean(shownText(label, 'input') || writtenText(label))))) return '';
     const group = input.closest('[role="group"][aria-labelledby], fieldset');
@@ -442,6 +457,15 @@ var OriginFillDetector = (() => {
   }
 
   const FORM_CONTROLS = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea, [contenteditable="true"]';
+  /** Drop-downs drawn without an <input>: what they show is their value. */
+  const LIST_BUTTONS = '[role="combobox"]:not(input):not(textarea), [aria-haspopup="listbox"]:not(input):not(textarea)';
+  const WORDLESS = 'input, select, textarea, button, option, script, style, [contenteditable="true"], [aria-hidden="true"], [role="alert"], ' +
+    '.iti__flag-container, .flag-container, .select2-container, .chosen-container, .selectize-control';
+  /** What an element says beside its boxes, drop-downs and buttons. */
+  const wordsIn = (el, skip = `${WORDLESS}, ${LIST_BUTTONS}`, until = null) => clean(shownText(el, skip, AFFIX_OR_MARKER, null, until));
+  /** Whether a text can't be the name of a box: "+91", "₹", "DD/MM/YYYY", "Select…". */
+  const saysNothing = (text) => NOT_A_LABEL.test(text) || IS_EXAMPLE.test(text);
+  const NOTES = 'p, small, [class*="tip" i], [class*="hint" i], [class*="help" i], [class*="note" i], [class*="desc" i], [class*="info" i], [class*="error" i]';
 
   /** Text that can't be a label: dial codes, separators, required markers, currencies, "https://". */
   const NOT_A_LABEL = /^(?:[\s\d+()\-–—.,:;*#/\\|@%₹$€£¥]|\b(?:rs|inr|usd|eur|gbp|https?|www)\b)*$/i;
@@ -450,26 +474,146 @@ var OriginFillDetector = (() => {
    * Many forms (Yello, Rails/Bootstrap, tables) put the label next to the input without
    * linking them. Walk up while the container holds no other field and use its text.
    */
-  function nearbyText(input, clean) {
+  function nearbyText(input) {
+    let tags = null; // The skills already in a box that turns each into a tag: its value, not its label
+    const isWordless = (el) => el.matches(WORDLESS) || (el.matches(LIST_BUTTONS) && (el === input || !el.contains(input))) || (!!tags && tags.has(el));
     let node = parentOf(input);
-    for (let depth = 0; node && node !== document.body && depth < 5; depth++) {
-      const others = Array.from(node.querySelectorAll(FORM_CONTROLS)).filter(c =>
-        c !== input && !(input.type === 'radio' && c.type === 'radio' && c.name === input.name));
-      if (others.length > 0) break;
+    for (let depth = 0; node && node !== document.body && depth < 14; depth++) {
+      if (othersIn(node, input, 1).length > 0) break;
+      if (depth >= 5) { // That far away only a <label> that isn't tied to a box
+        const text = clean(shownText(looseLabels(node, input), '', MARKER));
+        if (text) return text;
+        node = parentOf(node);
+        continue;
+      }
 
       // A block with several headings holds more than this field: its own heading is the last
       // one above it ("Education … Experience summary [box]")
       const above = Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))
         .filter(h => (h.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING) && clean(shownText(h)));
-      const text = clean(shownText(node,
-        'input, select, textarea, button, option, script, style, [aria-hidden="true"], ' +
-        '.iti__flag-container, .flag-container, .select2-container, .chosen-container, .selectize-control', AFFIX_OR_MARKER,
-        above.length > 1 ? above[above.length - 1] : null));
-      if (text && !NOT_A_LABEL.test(text)) return text.slice(0, 200);
+      const from = above.length > 1 ? above[above.length - 1] : null;
+      let text = clean(shownText(node, isWordless, AFFIX_OR_MARKER, from));
+      if (text && !tags && input.matches('input, [contenteditable]') && node.querySelector(CLOSERS)) {
+        tags = new Set(OriginFillTags.readTags(input).map(tag => tag.el));
+        text = clean(shownText(node, isWordless, AFFIX_OR_MARKER, from));
+      }
+      if (text && !NOT_A_LABEL.test(text)) return askedAbove(node, input, text, isWordless) || text.slice(0, 200);
 
       node = parentOf(node);
     }
     return '';
+  }
+
+  const CLOSERS = '[aria-label^="remove" i], [aria-label^="delete" i], [class*="close" i], [class*="remove" i], [class*="delete" i], [class*="cross" i], [class*="times" i]';
+
+  /**
+   * What a row asks when all there is beside its box is a note under it:
+   * <label>Last name</label><div><input><p>(If you have none, enter a dot.)</p></div>
+   */
+  function askedAbove(node, input, text, isWordless) {
+    if (/^(checkbox|radio)$/.test(input.type) || /\p{L}/u.test(clean(shownText(node, isWordless, AFFIX_OR_MARKER, null, input)))) return '';
+    const isNote = /^\(|[.!]$/.test(text) || text.length > 60 || !clean(shownText(node, el => isWordless(el) || el.matches(NOTES), AFFIX_OR_MARKER));
+    if (!isNote) return ''; // A label drawn below its box
+    for (let up = parentOf(node), depth = 0; up && up !== document.body && depth < 4; up = parentOf(up), depth++) {
+      if (othersIn(up, input, 1).length > 0) return '';
+      const label = looseLabels(up, input).filter(l => isBefore(l, input));
+      const words = clean(label.length ? shownText(label, '', MARKER) : shownText(up, el => isWordless(el) || /^H[1-6]$/.test(el.tagName), AFFIX_OR_MARKER, null, input));
+      if (/\p{L}/u.test(words) && words.length <= 200) return words;
+    }
+    return '';
+  }
+
+  // eslint-disable-next-line no-bitwise
+  const isBefore = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  /**
+   * The other fields inside an element, or the first `most` of them: not the parts of this one,
+   * nor the search box of a list that is closed.
+   */
+  function othersIn(node, input, most = Infinity, isWanted = () => true) {
+    const isOther = (c) => c !== input && !c.contains(input) && !input.contains(c) && c.getAttribute('aria-hidden') !== 'true' &&
+      !(input.type === 'radio' && c.type === 'radio' && c.name === input.name) && isWanted(c) &&
+      !(c.matches(LIST_BUTTONS) ? isPartOf(c, input) : isInClosedList(c));
+    const others = [];
+    for (const control of node.querySelectorAll(`${FORM_CONTROLS}, ${LIST_BUTTONS}`)) {
+      if (isOther(control)) others.push(control);
+      if (others.length >= most) break;
+    }
+    return others;
+  }
+
+  /** A button that only opens the list of a box, or shows the dial code before a number. */
+  function isPartOf(button, input) {
+    return /^(?:[A-Z]{2}\b)?[^\p{L}]*$/u.test(button.textContent.trim()) || !!button.closest('.iti, .flag-container, .react-tel-input') ||
+      ((input.getAttribute('role') === 'combobox' || input.hasAttribute('aria-autocomplete')) && parentOf(button) === parentOf(input));
+  }
+
+  function isInClosedList(control) {
+    if (OriginFillDom.isVisible(control)) return false;
+    for (let up = parentOf(control), depth = 0; up && depth < 8 && !OriginFillDom.isVisible(up); up = parentOf(up), depth++) {
+      if (up.querySelector('[role="listbox"], [role="option"]')) return true;
+    }
+    return false;
+  }
+
+  /** Whether a <label> isn't tied to any box: it says nothing, or names one that isn't on the page (a widget put its own there: Oracle). */
+  function isLoose(label, input) {
+    if (label.contains(input) || label.querySelector(FORM_CONTROLS)) return false;
+    const root = label.getRootNode();
+    return !label.htmlFor || !(root.getElementById && root.getElementById(label.htmlFor));
+  }
+
+  /** The last such <label> before a box, or all there are. */
+  function looseLabels(node, input) {
+    const loose = Array.from(node.querySelectorAll('label')).filter(label => isLoose(label, input));
+    const before = loose.filter(label => isBefore(label, input) && clean(label.textContent));
+    return before.length ? before.slice(-1) : loose;
+  }
+
+  // "Duration" [month] [year] "To" [month] [year]: what is asked stands before the "To"
+  const JOINS = /^(?:to|till|until|through|and|[–—-])$/i;
+  const BEGINS = /^(?:from|start|since|between)$/i;
+
+  // Asked for in parts, or with a beginning and an end: several boxes of one kind may share the label
+  const IN_PARTS = /\b(dates?|to|till|until|duration|period|tenure|experience|birth|dob|from|start(ed)?|end(ed)?|join(ed|ing)?|reliev(ed|ing)|pass(ed|ing)|graduat\w+|complet\w+|month|year|when|since|valid\w*|expir\w+)\b/i;
+
+  /** The smallest element that holds two others. */
+  function boxAround(one, other) {
+    let box = parentOf(one);
+    while (box && !box.contains(other)) box = parentOf(box);
+    return box || document.body;
+  }
+
+  /**
+   * The <label> of a row that names its boxes once: "First Name" before a list of titles and a
+   * text box, "Duration" before four lists. Two text boxes under "Address" aren't the same.
+   * @param {HTMLElement} input
+   * @returns {HTMLElement|null}
+   */
+  function rowLabelOf(input) {
+    if (/^(checkbox|radio)$/.test(input.type) || (OriginFillTables.placeOf(input) || {}).isHeaded) return null;
+    const isList = (el) => el.matches(`select, ${LIST_BUTTONS}`);
+    let joiner = null;
+    for (let node = parentOf(input), depth = 0; node && node !== document.body && depth < 14; node = parentOf(node), depth++) {
+      const labels = Array.from(node.querySelectorAll('label')).filter(l => isBefore(l, input));
+      const nearest = () => {
+        const label = labels.pop();
+        return !label || (isLoose(label, input) && clean(shownText(label, '', MARKER))) ? label : nearest();
+      };
+      const last = nearest();
+      if (last && JOINS.test(clean(last.textContent))) joiner = last;
+      const label = last === joiner ? nearest() : last;
+      if (!label && othersIn(node, input, 6).length > 5) break;
+      if (!label) continue;
+      if (joiner && BEGINS.test(clean(label.textContent))) return joiner;
+      const between = othersIn(node, input, 4, c => isBefore(label, c) && isBefore(c, input));
+      // The first box of a row can have its name for its own: <label>Duration</label><select><select>
+      const sharesName = (c) => ownLabel(c) === clean(shownText(label, '', MARKER)) && boxAround(label, c).contains(input);
+      const isNamed = (c) => (ownLabel(c) && !JOINS.test(ownLabel(c)) && !sharesName(c)) || (clean(c.placeholder) && !IS_EXAMPLE.test(clean(c.placeholder)));
+      if (between.length > 3 || between.some(isNamed)) break;
+      return between.every(c => isList(c) !== isList(input)) || IN_PARTS.test(label.textContent) ? label : null;
+    }
+    return joiner;
   }
 
   // Drawn before or after the box, not part of its label: "₹", "+91", "https://"
@@ -501,21 +645,26 @@ var OriginFillDetector = (() => {
    * "No location found"), explanations under the question and anything matching `skip` are left
    * out.
    * @param {Element|Element[]} root - Several are read as one text
-   * @param {string} [skip] - Selector of parts to leave out
+   * @param {string|((el: Element) => boolean)} [skip] - What to leave out
    * @param {RegExp} [skipText] - Elements with this text are left out too
    * @param {Element|null} [from] - Leave out everything before this element
+   * @param {Element|null} [until] - Leave out this element and everything after it
    * @returns {string}
    */
-  function shownText(root, skip, skipText, from) {
+  function shownText(root, skip, skipText, from, until) {
     let parts = [];
+    let isOver = false;
+    const isSkipped = typeof skip === 'function' ? skip : (el) => !!skip && el.matches(skip);
     const walk = (node) => {
+      if (node === until) isOver = true;
+      if (isOver) return;
       if (node === from) parts = [];
       if (node.nodeType === 3) {
         parts.push(node.textContent);
         return;
       }
       if (node.nodeType !== 1) return;
-      if (node !== root && (WITHOUT_WORDS.test(node.tagName) || (skip && node.matches(skip)) ||
+      if (node !== root && !(until && node.contains(until)) && (WITHOUT_WORDS.test(node.tagName) || isSkipped(node) ||
         (skipText && skipText.test(node.textContent.trim())) || !OriginFillDom.isVisible(node) ||
         (parts.some(part => /\p{L}/u.test(part)) && isExplanation(node)))) return;
       node.childNodes.forEach(walk);
@@ -647,7 +796,10 @@ var OriginFillDetector = (() => {
     asksForPassword,
     applicationWasSent,
     getInputLabel,
+    rowLabelOf,
     shownText,
+    wordsIn,
+    saysNothing,
     isExplanation,
     isVisible,
 

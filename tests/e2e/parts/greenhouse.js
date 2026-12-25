@@ -15,7 +15,7 @@ module.exports = async (t) => {
   const picked = await page.evaluate(() => window.__picked);
 
   t.check('text fields', [picked.first_name, picked.last_name, picked.email], ['Ada', 'Lovelace', 'ada@example.com']);
-  t.check('phone: the code in its list, the rest of the number in the box', [picked.phone_country, picked.phone], ['United States +1', '(555) 123-4567']);
+  t.check('phone: the code in its list, the rest of the number in the box', [picked.phone_country, picked.phone], ['United States +1', '5551234567']);
   t.check('country ("USA" → "United States", not the islands)', picked.country, 'United States');
   t.check('city searched on the server, the one in the right state', picked['candidate-location'], 'Austin, Texas, United States');
   t.check('school searched on the server', picked['school--0'], 'Stanford University');

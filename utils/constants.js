@@ -35,6 +35,7 @@ var OriginFillPlatforms = Object.freeze([
   { name: 'Taleo', hosts: ['taleo.net'] },
   { name: 'SAP SuccessFactors', hosts: ['successfactors.com', 'successfactors.eu', 'sapsf.com', 'sapsf.eu'] },
   { name: 'Oracle Recruiting', hosts: ['oraclecloud.com'], path: /\/hcmUI\/CandidateExperience/i },
+  { name: 'Oracle Recruiting', hosts: ['careers.oracle.com'] },
   { name: 'Jobvite', hosts: ['jobvite.com'] },
   { name: 'BambooHR', hosts: ['bamboohr.com'], path: /^\/(careers|jobs)\b/i },
   { name: 'Recruitee', hosts: ['recruitee.com'] },
@@ -53,6 +54,7 @@ var OriginFillPlatforms = Object.freeze([
   { name: 'Keka', hosts: ['keka.com'], path: /^\/careers\b/i },
   { name: 'Indeed', hosts: ['smartapply.indeed.com'] },
   { name: 'Naukri', hosts: ['naukri.com'] },
+  { name: 'AMCAT', hosts: ['myamcat.com'] },
   { name: 'Internshala', hosts: ['internshala.com'] }
 ]);
 
@@ -120,6 +122,8 @@ var OriginFillMessages = Object.freeze({
   CANCEL_FILL: 'CANCEL_FILL',
   GET_LAST_REPORT: 'GET_LAST_REPORT',
   STATS_UPDATED: 'STATS_UPDATED',
+  KEEP_TURNS: 'KEEP_TURNS',             // Which job or school went in a form with room for one
+  FIND_TURNS: 'FIND_TURNS',
 
   // Everything stored stays in the extension; pages ask the background for it
   GET_PROFILE: 'GET_PROFILE',

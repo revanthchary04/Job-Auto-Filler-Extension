@@ -33,6 +33,7 @@ var OriginFillFieldMapper = (() => {
     'phoneType':        'personal.phoneType',
     'phoneCountryCode': 'personal.phoneCountryCode',
     'address':          'personal.address',
+    'streetAddress':    'personal.address',
     'address2':         'personal.address2',
     'fullAddress':      'personal.address',
     'city':             'personal.city',
@@ -59,6 +60,12 @@ var OriginFillFieldMapper = (() => {
     'eduCity':       'education[0].location',
     'eduState':      'education[0].location',
     'eduCountry':    'education[0].location',
+    'eduGraduated':  'education[0].endYear',
+    'eduPursuing':   'education[0].endYear',
+    'eduMostRecent': 'education[0].endYear',
+    'eduHighest':    'education[0].degree',
+    'eduPeriod':     'education[0].startYear',
+    'eduResult':     'education[0].endYear',
 
     // Work Experience
     'company':       'workExperience[0].company',
@@ -71,6 +78,7 @@ var OriginFillFieldMapper = (() => {
     'workCountry':   'workExperience[0].location',
     'workBullets':   'workExperience[0].bullets',
     'isCurrent':     'workExperience[0].isCurrent',
+    'workPeriod':    'workExperience[0].startDate',
 
     // Other
     'skills':        'skills',
@@ -81,10 +89,12 @@ var OriginFillFieldMapper = (() => {
   const SECTION_OF_FIELD = Object.freeze({
     institution: 'education', degree: 'education', fieldOfStudy: 'education', gpa: 'education',
     eduStartYear: 'education', eduEndYear: 'education', eduEndMonth: 'education', eduLocation: 'education',
-    eduCity: 'education', eduState: 'education', eduCountry: 'education',
+    eduCity: 'education', eduState: 'education', eduCountry: 'education', eduGraduated: 'education',
+    eduPursuing: 'education', eduMostRecent: 'education', eduHighest: 'education', eduPeriod: 'education', eduResult: 'education',
+    moreEducation: 'education', moreWork: 'work',
     company: 'work', jobTitle: 'work', workStartDate: 'work', workEndDate: 'work',
     workLocation: 'work', workCity: 'work', workState: 'work', workCountry: 'work',
-    workBullets: 'work', isCurrent: 'work',
+    workBullets: 'work', isCurrent: 'work', workPeriod: 'work',
     website: 'website'
   });
 
@@ -115,7 +125,7 @@ var OriginFillFieldMapper = (() => {
   }
 
   // Somebody else's details: "Emergency contact phone", "Manager's email"
-  const OTHER_PERSON = /\b(emergency|references?|referees?|referr(er|al|ed|ing)|manager|supervisor|parents?|guardian|spouse|father|mother|husband|wife|nominee|dependents?|recruiter|interviewer|friend|relatives?|contact\s+person|principal|professor|teacher|colleague|witness|next\s+of\s+kin)('?s)?\b/;
+  const OTHER_PERSON = /\b(emergency|references?|referees?|referr(er|al|ed|ing)|manager|supervisor|parents?|guardian|spouse|father|mother|husband|wife|nominee|dependents?|recruiter|interviewer|friend|relatives?|contact\s+person|principal|professor|teacher|colleague|witness|next\s+of\s+kin|ref(?=\.?\s+(contact|name|person|phone|mobile|e-?mail)\b))('?s)?\b/;
   // Places other than where the person lives: "City of birth", "Search jobs by city"
   const OTHER_PLACE = /\b(birth|born|compan(y|ies)|employers?|employment|organi[sz]ation|clients?|schools?|colleges?|university|institut\w*|offices?|branch|work|working|jobs?|roles?|positions?|search|filter|interview|exam(ination)?|test|cent(er|re)|venue|prefer(red|ences?)?|choice|relocat\w*|travel\w*|visit\w*|nearest|wish|willing|like|interested|apply\w*|posting|bank|stud(y|ied|ying)|graduat\w*|degree)\b/;
   const OTHER_EMAIL = /\b(alternat\w*|secondary|other|official|work|office|business|company|employer|schools?|colleges?|university|institut\w*|domain|server|template|campaigns?|marketing|client|subject|newsletters?|alerts?|experience|years)\b/;
@@ -133,16 +143,25 @@ var OriginFillFieldMapper = (() => {
   const MONTH_AND_YEAR = /\bmonth\s*(and|&|\/|,)?\s*year\b/;
   const NAME_EXCLUDES = [OTHER_PERSON, /\bpreferred\b/, /\bnick\s*name\b/, /\bphonetic\b/];
 
+  // The university or board behind a college: "Board/University", "Affiliated university"
+  const BOARD_OR_UNIVERSITY = /^(name\s+of\s+(the\s+|your\s+)?|your\s+|education(al)?\s+|examin\w+\s+)?(board|(board|university)\s*(\/|or|and|&)\s*(board|university))(\s+name)?\b(?!\s*(\/|or|and|&)?\s*(school|college|institut))|\baffiliat(ed|ing|ion)\b.*\b(university|board)\b|\b(university|board)\s+affiliat\w*|\bawarding\s+(body|university|board|institution)\b/;
+  // A time spent somewhere: "Start of course", "Employment ended"
+  const STINT = '(?:course|stud(?:y|ies)|program(?:me)?|degree|education|employment|job|work|service)';
+  const NOT_GRADUATED = [SCHOOL_EXAM, HIGH_SCHOOL, /\b(when|year|date|month|not|will|expected?|if|where|which|from|at|outside|abroad|accredited)\b/];
+  const EMPLOYERS = 'employer|company|organi[sz]ation';
+  const SCHOOLS = 'school|college|university|institution|institute';
+  const CERTIFICATES = '(?:certifications|certification\\(s\\)|certificates|certificate\\(s\\))';
+  const LICENCES = '(?:licen[cs]es?|courses|trainings?|accreditations)';
+
   /**
    * Ordered rules — first match wins. Patterns run against lower-cased label text (and, with
    * lower confidence, against attribute hints such as name/id split into words).
    * `context` limits a rule to fields inside a given section; `controls` limits it to control
    * kinds ('text', 'choice' for a set of options, 'checkbox'); `several` to fields that take more
-   * than one answer; `yesNo` lets it answer yes/no questions; `doubt` marks wordings worth a
-   * second look.
+   * than one answer; `yesNo` lets it answer yes/no questions; `polar` limits it to a tick box or
+   * a Yes and No to pick from; `doubt` marks wordings worth a second look; `words` are ones to
+   * expect in its label besides LABEL_WORDS.
    */
-  const CERTIFICATES = '(?:certifications|certification\\(s\\)|certificates|certificate\\(s\\))';
-  const LICENCES = '(?:licen[cs]es?|courses|trainings?|accreditations)';
   const DETECTION_RULES = [
     // ─── Contact ─────────────
     { fieldType: 'email', patterns: [/\be-?mail\b/],
@@ -156,7 +175,7 @@ var OriginFillFieldMapper = (() => {
       exclude: [OTHER_PERSON, OTHER_PHONE] },
 
     // ─── Name ─────────────
-    { fieldType: 'prefix', patterns: [/\bsalutation\b/, /\bhonorific\b/, /\bcourtesy\s+title\b/, /^(name\s+)?prefix$/, /^title\s*[(:-]\s*(mr|mrs|ms|miss|mx|dr)\b/], exclude: NAME_EXCLUDES },
+    { fieldType: 'prefix', patterns: [/\bsalutation\b/, /\bhonorific\b/, /\bcourtesy\s+title\b/, /^(name\s+)?prefix$/, /^title\s*[(:-]\s*(mr|mrs|ms|miss|mx|dr)\b/, /^(mr|mrs|ms|miss|mx|dr)\.?(\s*[\/,|]\s*(mr|mrs|ms|miss|mx|dr|prof)\.?)+$/], exclude: NAME_EXCLUDES },
     { fieldType: 'preferredFullName', controls: ['text'], patterns: [/\bpreferred\s+full\s+name\b/, /\bpreferred\s+first\s+(name\s+)?(and|&)\s+last\s+name\b/], exclude: [OTHER_PERSON] },
     { fieldType: 'lastName', patterns: [/\bpreferred\s+(last\s*name|family\s*name|sur\s*name)\b/], exclude: [OTHER_PERSON] },
     { fieldType: 'preferredName', long: true, controls: ['text'], patterns: [/\bname\b.*\byou(\s*['’]d|\s+would)?\s+(prefer|like)\b.*\b(use|called|call|go\s+by|refer)\b/, /\bwhat\s+(should|can|may)\s+we\s+call\s+you\b/, /\bpreferred\s+(first\s+)?name\b/, /\bnick\s*name\b/, /\b(known|goes)\s+(as|by)\b/], exclude: [OTHER_PERSON] },
@@ -170,9 +189,9 @@ var OriginFillFieldMapper = (() => {
     { fieldType: 'address2', patterns: [/\baddress\s*(line)?\s*2\b/, /\b(apt|apartment|suite|unit)\b/],
       exclude: [OTHER_PERSON, /\b(business|tests?|testing|g\s+suite|google|price|organi[sz]ational|experience|years|company|employer)\b/] },
     { fieldType: 'fullAddress', patterns: [/\b(full|complete|entire)\s+((current|present|permanent|residential|postal|mailing|home)\s+)?address\b/, WHOLE_ADDRESS], exclude: [OTHER_PERSON, OTHER_ADDRESS] },
-    { fieldType: 'address', excludeLabel: [ADDRESS_PART, WHOLE_ADDRESS], patterns: [/\baddress\s*(line)?\s*1\b/, /\bstreet(\s*address)?\b/, /\b(mailing|home|current|residential|permanent|postal)\s+address\b/, /^((what\s+is\s+)?your\s+)?address$/],
+    { fieldType: 'address', excludeLabel: [ADDRESS_PART, WHOLE_ADDRESS], patterns: [/\baddress\s*(line)?\s*1\b/, /\bstreet(\s*address)?\b/, /\b(mailing|home|current|present|residential|permanent|postal|communication|correspondence)\s+address\b/, /\baddress\s+for\s+(communication|correspondence)\b/, /^((what\s+is\s+)?your\s+)?address$/],
       exclude: [OTHER_PERSON, OTHER_ADDRESS] },
-    { fieldType: 'currentLocation', patterns: [
+    { fieldType: 'currentLocation', words: /^location$/, patterns: [
       /^(current|present|your)\s+location$/,
       /\bwhere\s+(are|do)\s+you\s+((currently|presently)\s+)?(located|based|live|reside|living)\b/,
       /\b(what|which)\s+(location|place)\s+(are|do)\s+you\s+(currently\s+)?(located|based|live|reside|living)\b/,
@@ -187,8 +206,11 @@ var OriginFillFieldMapper = (() => {
       /\bwhere\s+(do|will|would)\s+you\s+(plan\s+on|be|like\s+to\s+be)\s+working\b/,
       /\b(what|which)\s+(city|country|location|place)\b.*\bwill\s+you\s+(be\s+)?work(ing)?\s+(from|in)\b/
     ] },
+    // "Employer city", "School country"
+    ...[['work', EMPLOYERS], ['edu', SCHOOLS]].flatMap(([entry, whose]) => [['City', 'city|town'], ['State', 'state|province'], ['Country', 'country']]
+      .map(([part, words]) => ({ fieldType: entry + part, labelOnly: true, patterns: [new RegExp(`^(?:${whose})(?:'?s)?\\s+(?:${words})(?:\\s*(?:\\/|or)\\s*(?:town|region|province|state))?$`)] }))),
     { fieldType: 'city', patterns: [/\bcity\b/, /\btown\b/, /\bmunicipality\b/, /\bsuburb\b/], exclude: [OTHER_PERSON, OTHER_PLACE] },
-    { fieldType: 'zipCode', patterns: [/\bzip\b/, /\bpostal\b/, /\bpost\s*code\b/, /\bpin\s*code\b/, /\bpincode\b/],
+    { fieldType: 'zipCode', patterns: [/\bzip\b/, /\bpostal\b/, /\bpost\s*code\b/, /\bpin\s*code\b/, /\bpincode\b/, /^(area\s+|city\s+)?pin(\s+(no|number))?$/],
       exclude: [OTHER_PERSON, OTHER_PLACE, /\b(file|upload|archive)\b/] },
     { fieldType: 'state', patterns: [/\bstate\b/, /\bprovince\b/, /\bprefecture\b/, /^region$/],
       exclude: [OTHER_PERSON, OTHER_PLACE, /\bunited\s+states\b/, /\bstate\s+of\s+(health|mind|the\s+art)\b/, /\bstate\s+of\s+(your|our|this|an?|the)\b(?!.*\b(residen\w*|domicile|address|home)\b)/, /\bplease\s+state\b/,
@@ -204,6 +226,33 @@ var OriginFillFieldMapper = (() => {
 
     // ─── Common application questions ─────────────
     { fieldType: 'referralSource', story: true, patterns: [/\bhow(\s+did|\s*['’]d)\s+you\s+(first\s+)?(hear|learn|find\s+out|(come|get)\s+to\s+know|know\s+about|find\s+(us|this|the))\b/, /\bhow\s+you\s+(first\s+)?(heard|learned|learnt|found)\b/, /\bwhere\s+did\s+you\s+(first\s+)?(hear|find|see|learn)\b/, /\b(which|what)\s+((job|career|online|social)\s+)?(web\s*site|site|platform|board|portal|source|channel)\b.*\b(see|saw|find|found|hear|heard|learn|learned|come\s+across)\b/, /\b(referral|recruitment|candidate|application)\s+source\b/, /^source$/] },
+    // In one job or one school: is it the current one?
+    { fieldType: 'isCurrent', context: ['work'], polar: true, patterns: [
+      /\b(is\s+this|this\s+is)\s+(still\s+)?(your|my|the)\s+(current|present)\s+(job|position|employer|role|company|employment|workplace)\b/,
+      /\b(are|do)\s+you\s+(currently|still|presently)\s+(work(ing)?|employed)\s+(here|there|(at|for|in|with)\s+this)\b/,
+      /^(i\s+(am\s+)?)?(currently|presently|still)\s+(work(ing)?|employed)(\s+(here|there|(at|for|in|with)\s+(this|the)\s+\w+))?$/,
+      /^(my\s+|your\s+)?(current|present)\s+(job|position|employer|employment|role|company|organi[sz]ation)$/,
+      /^(present|current(ly)?|ongoing|in\s+progress|till\s+(date|now|present)|to\s+date|until\s+now)$/
+    ],
+      exclude: [/\b(us|our|group|subsidiar\w*|affiliate\w*)\b/] },
+    { fieldType: 'eduMostRecent', context: ['education'], polar: true,
+      patterns: [/\b(most\s+recent|latest)\b.*\b(education|school|degree|qualification|institution|college|university|course)\b/, /^(is\s+)?this\s+(is\s+)?(my|your|the)\s+(most\s+recent|latest)\b/] },
+    { fieldType: 'eduHighest', context: ['education'], polar: true,
+      patterns: [/\bhighest\b.*\b(education|degree|qualification|level)\b/] },
+    { fieldType: 'eduPursuing', context: ['education'], polar: true, patterns: [
+      /\b(currently|presently|still)\s+(pursuing|studying|stud(y|ied)|enrol+ed|attend(ing)?|undergoing|in\s+(college|school|university|progress)|a\s+student|go(ing)?\s+(here|to)|here)\b/,
+      /^(i\s+(am\s+)?)?(pursuing|studying|enrol+ed|attending)(\s+(this|here|now|currently|at\s+present))*$/,
+      /^(my\s+|your\s+)?current\s+(education|course|school|college|degree|program(me)?|institution|university)$/,
+      /^(present|current(ly)?|ongoing|in\s+progress|till\s+(date|now|present)|to\s+date|until\s+now)$/,
+      /\b(course|degree|education|program(me)?|studies)\s+(is\s+)?(still\s+)?(ongoing|in\s+progress)\b/,
+      /\b(is\s+this|this\s+is)\s+(still\s+)?(your|my|the)\s+current\s+(course|school|college|degree|education)\b/
+    ],
+      exclude: [SCHOOL_EXAM] },
+    { fieldType: 'eduResult', context: ['education'], labelOnly: true, patterns: [/^((final|exam(ination)?|degree|course)\s+)?results?(\s+status)?$/, /^(course|degree|education|qualification|completion|passing)\s+status$/] },
+    // "Add experience: Yes / No" opens the boxes for one more
+    ...[['moreWork', '(?:work\\s+)?(?:experiences?|employments?|jobs?|employers?|work\\s+history)'], ['moreEducation', '(?:education(?:al)?(?:\\s+(?:details?|qualifications?))?|qualifications?|degrees?|schools?|colleges?|institut(?:es?|ions?))']]
+      .map(([fieldType, what]) => ({ fieldType, polar: true, patterns: [new RegExp(`^(?:(?:do\\s+you\\s+)?(?:want|wish|like)\\s+to\\s+)?add\\s+(?:(?:an|any|one|a|more|another|additional|other|further|previous|next)\\s+)*${what}(?:\\s+details?)?$`), new RegExp(`^(?:do\\s+you\\s+)?(?:have\\s+)?(?:you\\s+)?(?:any\\s+)?(?:more|another|additional|further)\\s+${what}(?:\\s+to\\s+add)?$`),
+        new RegExp(`^(?:do\\s+you\\s+)?(?:have\\s+)(?:you\\s+)?(?:any\\s+)?other\\s+${what}(?:\\s+to\\s+add)?$`), new RegExp(`^(?:any\\s+)?other\\s+${what}\\s+to\\s+add$`)] })),
     { fieldType: 'previouslyEmployed', yesNo: true, controls: ['text', 'choice', 'checkbox'], patterns: [
       /\b(previously|formerly|ever|currently|before)\s*,?\s+(been\s+)?(worked|employed|work)\s+(for|at|by)\b/,
       /\bhave\s+you\s+(ever\s+|previously\s+)?been\s+(previously\s+)?employed\s+(by|at|with)\b/,
@@ -227,12 +276,15 @@ var OriginFillFieldMapper = (() => {
     { fieldType: 'institution', patterns: [/\b(school|university|college|institution|institute)\b/],
       exclude: [OTHER_PERSON, SCHOOL_EXAM, /\b(high|secondary|primary|elementary|middle|junior|senior)\s+school\b/, /\bschool\s+district\b/, /\bdegree\b/, /\bmajor\b/,
         /\b(roll|enrol\w*|registration|student|id|number|code|address|e-?mail|phone|city|state|country|url|website|year|date|month|percentage|marks|score|rank|tier|type|fees?|dean|placement|clubs?|activit\w*|projects?|achievements?|joining|admission|from|recruit\w*|hiring|visit\w*|c?gpa|grades?|average|result|major|subject)\b/], excludeLabel: [OTHER_BOX] },
+    // Who gives the degree, beside a box for the college: see asksForBoard
+    { fieldType: 'institution', context: ['education'], labelOnly: true, patterns: [BOARD_OR_UNIVERSITY], exclude: [SCHOOL_EXAM, /\b(roll|registration|number|marks|percentage|year|date)\b/] },
     { fieldType: 'fieldOfStudy', patterns: [
       /\bwhat\s+(did|do|are|were)\s+you\s+(currently\s+)?(study(ing)?|major(ing)?\s+in|speciali[sz](e|ing)\s+in|graduate\s+in)\b/,
       /\bwhat\s+(is|was)\s+your\s+(\w+\s+)?degree\s+in$/, /^degree\s+in$/,
       /\b(what|which)\s+(subjects?|field)\b.*\b(degree|stud(y|ied|ying)|major(ed)?|graduat\w*)\b/
     ],
       exclude: [SCHOOL_EXAM, HIGH_SCHOOL, /\b(second|minor)\b/] },
+    { fieldType: 'degree', patterns: [/^name\s+of\s+(the\s+|your\s+)?(degree|qualification)\b/], exclude: [SCHOOL_EXAM, /\b(school|college|university|institut\w*|subject|major)\b/] },
     { fieldType: 'degree', patterns: [/\bdegree\b/, /\blevel\s+of\s+education\b/, /\beducation(al)?\s+level\b/, /\bhighest\s+(level\s+of\s+)?education\b/, /\bqualification\b/, /^(course|program(me)?)(\s+(name|type|pursued|completed))?$/],
       // "Degree Subject/Major" asks for the subject, not the degree
       exclude: [SCHOOL_EXAM, /^(post-?\s?)?(senior\s+)?(high|secondary)\s+school\b/, /\bdegree\s+(to\s+which|of\s+(?!stud|education|bachelor|master))/, /\b(subject|major|field|speciali[sz]ation|branch|stream|discipline)\b/,
@@ -242,33 +294,63 @@ var OriginFillFieldMapper = (() => {
     // School-leaving exams (10th, 12th) are Common Questions, not your degree
     { fieldType: 'gpa', patterns: [/\bgpa\b/, /\bcgpa\b/, /\bgrade\s+point\b/, /\bgrade\s+average\b/, /\boverall\s+result\b/], exclude: [SCHOOL_EXAM, HIGH_SCHOOL, /\b(scale|maximum|minimum|out\s+of|cut-?\s?off)\b/] },
     // As a percentage. "8.6" doesn't answer these, see OriginFillFormats.wrongScale
-    { fieldType: 'gpa', patterns: [new RegExp(`${MARKS}.*${STUDIES}`), new RegExp(`${STUDIES}.*${MARKS}`), /^(aggregate|overall|total)\s+(percentage|marks)\b/], exclude: [SCHOOL_EXAM, HIGH_SCHOOL, OTHER_MARKS] },
-    { fieldType: 'gpa', context: ['education'], patterns: [/^(final\s+)?(percentage|marks|aggregate)(\s*(%|\(%\)|obtained|secured|scored|marks|percentage))*$/] },
+    { fieldType: 'gpa', patterns: [new RegExp(`${MARKS}.*${STUDIES}`), new RegExp(`${STUDIES}.*${MARKS}`), /^(aggregate|overall|total)\s+percentage\b/, /^(aggregate|overall)\s+marks\b/, /^total\s+marks\s*(%|\(%\)|obtained|secured|scored)/], exclude: [SCHOOL_EXAM, HIGH_SCHOOL, OTHER_MARKS] },
+    { fieldType: 'gpa', context: ['education'], patterns: [/^(final\s+)?(percentage|marks|aggregate)(\s*(%|\(%\)|obtained|secured|scored|marks|percentage))*$/,
+      /^(?:(?:final|overall|total|average|aggregate)\s+)?(?:%|percent(?:age)?)\s*(?:of\s+)?(?:marks|score|aggregate)?(?:\s+(?:obtained|secured|scored|achieved))?$/,
+      /^(?:%|percent(?:age)?|marks|score)\s*(?:\/|or|&|and)\s*(?:grade|class|division|score|marks|%|percent(?:age)?)$/, /^(?:grade|class|division|score)\s*(?:\/|or|&|and)\s*(?:marks|%|percent(?:age)?)$/] },
+    // The columns of a table of exams
+    { fieldType: 'degree', context: ['education'], labelOnly: true, patterns: [/^(?:name\s+of\s+(?:the\s+)?)?(?:exam(?:ination)?s?|course|degree|qualification)(?:\s*(?:\/|,|or|&|and)\s*(?:degree|course|class|exam(?:ination)?|qualification|diploma|certificate))*(?:\s+(?:name|passed|completed|attended|obtained))?$/] },
+    { fieldType: 'fieldOfStudy', context: ['education'], labelOnly: true, doubt: /./, patterns: [/^(?:(?:main|major|principal|core|special|elective)\s+)?subjects?(?:\s+(?:studied|taken|offered))?$/] },
+    { fieldType: 'institution', context: ['education'], labelOnly: true, doubt: /./, patterns: [
+      /^name\s*(?:and|&|,|\/|with)\s*(?:full\s+)?(?:address|location|place|city)\s+of\s+(?:the\s+)?(?:school|college|university|institut(?:e|ion))(?:\s*(?:\/|or|,)\s*(?:school|college|university|institut(?:e|ion)))*$/,
+      /^(?:name\s+of\s+(?:the\s+)?)?(?:school|college|university|institut(?:e|ion))(?:\s*(?:\/|or|,)\s*(?:school|college|university|institut(?:e|ion)))*(?:\s+name)?\s*(?:and|&|,|with)\s*(?:its\s+|full\s+)?(?:address|location|place|city)$/] },
     { fieldType: 'eduEndMonth', patterns: [/\bmonth\s+of\s+(graduation|passing|completion)\b/, /\b(graduation|passing|completion)\s+month\b/], exclude: [SCHOOL_EXAM, HIGH_SCHOOL, MONTH_AND_YEAR] },
+    { fieldType: 'eduEndYear', labelOnly: true, patterns: [/^((passing|pass(ed)?\s?-?out|graduati(on|ng))\s+)?batch(\s+year)?$/, /^year\s+of\s+batch$/], exclude: [SCHOOL_EXAM, HIGH_SCHOOL] },
     { fieldType: 'eduEndYear', patterns: [/^graduation$/, /\b(what|which)\s+year\b.*\b(you\s+(\w+\s+){0,2}graduat(e|ed|ing)|your\s+graduation)\b/, /\bgraduating\s+(year|class)\b/, /\bgraduation\s*(date|year)\b/, /\b(graduation|passing|completion)\s+month\s*(and|&|\/|,)\s*year\b/, /\bmonth\s*(and|&|\/|,)\s*year\s+of\s+(graduation|passing|completion)\b/, /\bwhen\s+(did|do|will|are)\s+you\s+(\w+\s+){0,3}graduat(e|ing)\b/, /\bwhen\s+(did|do|will)\s+you\s+(\w+\s+){0,2}(finish|complete|obtain|receive|get|earn)\s+(\w+\s+){0,3}(degree|studies|education|graduation)\b/, /\bexpected\s+graduation\b/, /\b(year|date)\s+of\s+(graduation|passing|completion)\b/, /\b(passing|passed\s+out|completion)\s+year\b/],
       exclude: [SCHOOL_EXAM, HIGH_SCHOOL, /\b(percent\w*|marks?|score|cgpa|gpa|project|course|certificat\w*)\b/] },
 
+    { fieldType: 'eduGraduated', context: ['education'], controls: ['checkbox', 'choice'],
+      patterns: [/^(i\s+(have\s+)?)?graduated\b.{0,40}$/, /\b(degree|diploma)\s+(completed|received|earned|obtained|conferred|awarded)\b/, /\b(completed|received|earned|obtained)\s+(this|the|your|my|a)\s+(degree|diploma)\b/],
+      exclude: NOT_GRADUATED },
+    { fieldType: 'eduGraduated', context: ['education'], yesNo: true,
+      patterns: [/\b(did|have)\s+you\s+(already\s+)?graduated?\b/, /\b(did|have)\s+you\s+(completed?|received?|earn(ed)?|obtain(ed)?|finish(ed)?)\s+(this|the|your|a)\s+(degree|diploma|course|program(me)?)\b/],
+      exclude: NOT_GRADUATED },
+
     // ─── Dates (meaning depends on the section) ─────────────
     { fieldType: 'startDate', context: ['work', 'education'],
-      patterns: [/^(from|start)$/, /\b(start|from|begin(ning)?)\s*(date|year|month)\b/, /\bfirst\s+year\s+attended\b/, /\bdate\s+(started|from|of\s+joining)\b/, /\benrol+(ment|ed)\s+(date|year)\b/],
-      exclude: [/\b(availab\w*|desired|earliest|expected|preferred|possible|anticipated|proposed|soonest|when)\b/] },
+      patterns: [/^(from|since|start(ed)?|join(ed|ing)|enrol+ed|admitted|admission)(\s+(on|in|from))?$/, /\b(start|from|begin(ning)?|joining|admission|commencement|entry|enrol+(ment|ed))\s*(date|year|month)\b/, /\bfirst\s+year\s+attended\b/,
+        /\b(date|year|month)\s+(started|joined|from$|of\s+(joining|starting|start|admission|entry|commencement|enrol+ment))/, new RegExp(`\\b(start|beginning|commencement)\\s+of\\s+(the\\s+|your\\s+)?${STINT}\\b`), new RegExp(`^(\\w+\\s+){0,3}${STINT}\\s+(start(ed|s)?|from|since|commence(d|ment))$`), /\b(worked|working|studied|employed|attended)\s+(here\s+)?(from|since)\b/],
+      exclude: [SCHOOL_EXAM, HIGH_SCHOOL, /\b(availab\w*|desired|earliest|expected|preferred|possible|anticipated|proposed|soonest|when|like\s+to)\b/] },
+    { fieldType: 'startDate', context: ['work', 'education'], labelOnly: true, patterns: [/^(?:period|duration|service|tenure|employment|employed|worked|studied|attended)\s*(?:\(\s*|[:–-]\s*)?(?:from|start)(?:\s+date)?\s*\)?$/, /^d\.?\s?o\.?\s?j\.?$/] },
+    { fieldType: 'endDate', context: ['work', 'education'], labelOnly: true, patterns: [/^(?:period|duration|service|tenure|employment|employed|worked|studied|attended)\s*(?:\(\s*|[:–-]\s*)?(?:to|till|until|end)(?:\s+date)?\s*\)?$/, /^d\.?\s?o\.?\s?[lr]\.?$/] },
     { fieldType: 'endDate', context: ['work', 'education'],
-      patterns: [/^(to|end)$/, /\b(end|to|until|finish|completion|leaving)\s*(date|year|month)\b/, /\blast\s+year\s+attended\b/, /\bdate\s+(ended|to|left|of\s+(leaving|relieving))\b/] },
+      patterns: [/^(to|until|till|up\s*to|end(ed)?|left|relieved|passing|passed(\s+out)?|completed|completion|leaving|relieving)(\s+(on|in))?$/, /\b(end|to|until|till|finish(ing)?|completion|leaving|relieving|exit|separation|passing)\s*(date|year|month)\b/, /\blast\s+year\s+attended\b/, /\blast\s+(working\s+)?(day|date)(\s+(of\s+work(ing)?|worked|at\s+work))?$/,
+        /\b(date|year|month)\s+(ended|to$|left|relieved|completed|of\s+(leaving|relieving|exit|separation|completion|finishing|passing))/, new RegExp(`\\b(end|completion)\\s+of\\s+(the\\s+|your\\s+)?${STINT}\\b`), new RegExp(`^(\\w+\\s+){0,3}${STINT}\\s+(end(ed|s)?|until|till|completion|completed)$`), /\b(worked|studied|employed|attended)\s+(here\s+)?(to|till|until|up\s*to)\b/],
+      exclude: [SCHOOL_EXAM, HIGH_SCHOOL] },
+    // "Employment Period" with "From" and "To" under it
+    ...[['workStartDate', 'employment|work(?:ing)?|job|service', '(?:from|start)'], ['workEndDate', 'employment|work(?:ing)?|job|service', '(?:to|till|until|end)'],
+      ['eduStartYear', 'course|education|stud(?:y|ies)|academic|degree', '(?:from|start)'], ['eduEndYear', 'course|education|stud(?:y|ies)|academic|degree', '(?:to|till|until|end)']]
+      .map(([fieldType, what, end]) => ({ fieldType, labelOnly: true, patterns: [new RegExp(`^(?:${what})\\s+(?:period|duration|dates?|tenure|term|session)\\W+${end}(?:\\s+(?:date|month|year))?$`)] })),
 
     // ─── Work Experience ─────────────
     { fieldType: 'jobTitle', patterns: [/\bjob\s+title\b/, /\bposition\s+title\b/, /\bdesignation\b/, /\b(current|present|previous|last|latest|(most\s+)?recent|former)\s+(job\s+|work\s+)?(title|role|position)\b/,
       /^(your\s+)?(position|role|title)\s+(held\s+)?(at|in|with)\s+(your\s+|the\s+)?(current|present|last|previous|(most\s+)?recent)\b/],
       exclude: [OTHER_PERSON, /\b(applied|applying|desired|interested|preferred|target|keywords?|search|why|leav\w*|responsib\w*|describe|start\w*|end|ended|dates?|years?|months?|duration|tenure|since|long|salary|location)\b/] },
-    { fieldType: 'jobTitle', context: ['work'], patterns: [/^(title|position|role)$/] },
+    { fieldType: 'jobTitle', context: ['work'], words: /^(?:post|rank)$/, patterns: [/^(title|position|role)$/, /^(?:job\s+)?(?:title|position|role|post)s?(?:\s*(?:\/|or|&|and)\s*(?:job\s+)?(?:title|position|role|post|rank)s?)*$/] },
+    { fieldType: 'jobTitle', labelOnly: true, words: /^(?:held|post|rank|s)$/, patterns: [/^(?:name\s+of\s+(?:the\s+)?)?(?:job\s+)?(?:title|position|role|post|designation|rank)(?:\(s\)|s)?(?:\s*(?:\/|or|&|and)\s*(?:title|position|role|post|designation|rank)s?)*\s+(?:last\s+)?held$/] },
+    { fieldType: 'jobTitle', labelOnly: true, patterns: [/^(your\s+)?(current\s+|present\s+)?(occupation|profession)(\s*\/\s*(job\s+)?(title|designation|position|role))?$/, /^((job\s+)?title|designation|position|role)\s*\/\s*(occupation|profession)$/] },
     { fieldType: 'company', patterns: [/\bwho\s+(do|are|did)\s+you\s+((currently|presently|last)\s+)?(work(ing)?\s+(for|with)|employed\s+(by|with))\b/,
       /^where\s+(do|are)\s+you\s+((currently|presently)\s+(work(ing)?|employed)|(work(ing)?|employed)\s+(currently|now|at\s+present))$/], exclude: [OTHER_PERSON] },
     { fieldType: 'company', patterns: [/\b(company|employer|organi[sz]ation)(\s+name)?\b/],
       exclude: [OTHER_PERSON, /\b(size|type|industry|web\s*site|linked\s*in|url|phone|address|e-?mail|location|city|state|country|description|about|our|this|hear|know|interest\w*|join\w*|why|policy|policies|values|culture|client|registration|number|gst|vat|turnover|revenue|dream|target|other|subsidiar\w*|leav\w*|reason|contact|may\s+we|start\w*|end\w*|from|to|date|years?|skills?|chart|structure)\b/] },
-    { fieldType: 'workLocation', context: ['work'], patterns: [/^location$/, /\b(job|work|office|company)\s+location\b/] },
-    { fieldType: 'eduLocation', context: ['education'], patterns: [/^location$/, /\b(school|college|university|institut\w*)\s+location\b/] },
+    { fieldType: 'company', context: ['work'], labelOnly: true, doubt: /./, patterns: [
+      /^name\s*(?:and|&|,|\/|with)\s*(?:full\s+)?(?:address|location|place|city)\s+of\s+(?:the\s+)?(?:company|employer|organi[sz]ation|firm)$/,
+      /^(?:name\s+of\s+(?:the\s+)?)?(?:company|employer|organi[sz]ation|firm)(?:['’]?s)?(?:\s+name)?\s*(?:and|&|,|with)\s*(?:its\s+|full\s+)?(?:address|location|place|city)$/] },
+    { fieldType: 'workLocation', context: ['work'], words: /^(location|posting)$/, patterns: [/^location$/, /\b(job|work|office|company)\s+location\b/, /^place\s+of\s+(?:work|posting|employment)$/] },
+    { fieldType: 'eduLocation', context: ['education'], words: /^location$/, patterns: [/^location$/, /\b(school|college|university|institut\w*)\s+location\b/, /^place\s+of\s+study$/] },
     { fieldType: 'isCurrent', context: ['work'], controls: ['checkbox'],
-      patterns: [/\bcurrent(ly)?\s+(work|working|employed)\b/, /\bi\s+(currently|still)\s+work\b/, /\bcurrent\s+(job|position|employer|role)\b/, /\bpresent\b/, /\bstill\s+(work|employed)\b/] },
-    { fieldType: 'workBullets', context: ['work'], story: true,
+      patterns: [/\bcurrent(ly)?\s+(work|working|employed)\b/, /\bi\s+(currently|still)\s+work\b/, /\bcurrent\s+(job|position|employer|role|company|organi[sz]ation)\b/, /\bpresent\b/, /\bstill\s+(work|employed)\b/] },
+    { fieldType: 'workBullets', context: ['work'], story: true, words: /^(roles|description|responsibilit(y|ies)|duties|accomplishments?|achievements?|summary)$/,
       patterns: [/\bdescription\b/, /\bresponsibilit(y|ies)\b/, /\bduties\b/, /\baccomplishments?\b/, /\bachievements?\b/, /\bsummary\b/] },
 
     // ─── Certifications ─────────────
@@ -290,13 +372,13 @@ var OriginFillFieldMapper = (() => {
   ];
 
   /** Field types that only make sense for short labels; long labels are usually questions. */
-  const QUESTION_FIELD_TYPES = new Set(['referralSource', 'previouslyEmployed']);
+  const QUESTION_FIELD_TYPES = new Set(['referralSource', 'previouslyEmployed', 'eduGraduated', 'eduPursuing', 'eduMostRecent', 'eduHighest']);
   const MAX_DATA_LABEL_LENGTH = 70;
 
   // Inside a job or a school entry these are the employer's or the school's
   const ENTRY_VERSION = Object.freeze({
-    work: { city: 'workCity', state: 'workState', country: 'workCountry', currentLocation: 'workLocation', eduLocation: 'workLocation', institution: null, email: null, phone: null, address: null, address2: null, zipCode: null, website: null, fullAddress: null },
-    education: { city: 'eduCity', state: 'eduState', country: 'eduCountry', currentLocation: 'eduLocation', workLocation: 'eduLocation', email: null, phone: null, address: null, address2: null, zipCode: null, website: null, fullAddress: null }
+    work: { city: 'workCity', state: 'workState', country: 'workCountry', currentLocation: 'workLocation', eduLocation: 'workLocation', institution: null, email: null, phone: null, phoneCountryCode: null, address: null, address2: null, zipCode: null, website: null, fullAddress: null },
+    education: { city: 'eduCity', state: 'eduState', country: 'eduCountry', currentLocation: 'eduLocation', workLocation: 'eduLocation', email: null, phone: null, phoneCountryCode: null, address: null, address2: null, zipCode: null, website: null, fullAddress: null }
   });
 
   // Words expected around a data label. A label with others ("Degree equivalency") is still
@@ -311,12 +393,14 @@ var OriginFillFieldMapper = (() => {
     'qualification degree course program programme school university college institute institution attended studied completed earned obtained received awarded pursued pursuing recent ' +
     'most latest previous prior former past presently percentage percent marks secured scored score studying went go graduated graduating graduation graduate undergraduate ug pg postgraduate bachelor bachelors master masters study major specialization specialisation branch ' +
     'stream discipline concentration subject engineering gpa cgpa grade point average overall result cumulative aggregate year years month date passing passed completion expected anticipated ' +
-    'start started end ended begin finish left joined enrolled job title position designation role company employer organization organisation work working experience ' +
+    'start started end ended begin finish left joined joining enrolled admission admitted commencement relieving relieved leaving till until since worked here there now still ongoing day department board ' +
+    'communication correspondence job title position designation role company employer organization organisation work working experience ' +
     'employment certifications certification certificates certificate licenses licences courses training skills skill key technical top core relevant tools technologies sets set linkedin linked github git hub portfolio website blog homepage online when more other than ' +
     'choices label input text').split(' '));
 
-  function hasUnfamiliarWords(text) {
-    return (text.match(/[a-z]+/g) || []).some(word => !LABEL_WORDS.has(word));
+  /** @param {RegExp} [own] - Words the rule for this kind of field knows */
+  function hasUnfamiliarWords(text, own) {
+    return (text.match(/[a-z]+/g) || []).some(word => !LABEL_WORDS.has(word) && !(own && own.test(word)));
   }
 
   // ─── Sensitive Question Detection Rules ───────────────────────
@@ -329,7 +413,7 @@ var OriginFillFieldMapper = (() => {
     { reason: 'Work authorization / visa', patterns: [/\bauthori[sz](ed|ation)\b.*\bwork\b/, /\bwork\s+(authori[sz]ation|permit|visa)\b/, /\blegally\s+(authori[sz]ed|eligible|able|entitled)\b/, /\beligib(le|ility)\s+to\s+work\b/, /\bsponsor(ship)?\b/, /\bvisa\b/, /\bimmigration\b/, /\bcitizen(ship)?\b/, /\bright\s+to\s+work\b/] },
     { reason: 'Background check', patterns: [/\bcriminal\b/, /\bconvict(ed|ion)\b/, /\bfelony\b/, /\bmisdemeanou?r\b/, /\bbackground\s+check\b/] },
     { reason: 'Voluntary self-identification', patterns: [/\bdisabilit(y|ies)\b/, /\bdisabled\b/, /\baccommodations?\b/, /\bveteran\b/, /\bmilitary\b/, /\barmed\s+forces\b/, /\bgender\b/, /\bsex\b/, /\bsexual\s+orientation\b/, /\bpronouns?\b/, /\btransgender\b/, /\brace\b(?!\s+(condition|car|day|time|course|track)s?\b)/, /\bracial\b/, /\bethnic(ity)?\b/, /\bhispanic\b/, /\blatin[oax]\b/, /\bmarital\b/, /\breligio(n|us)\b/] },
-    { reason: 'Personal identifiers', patterns: [/\bdate\s+of\s+birth\b/, /\bbirth\s*date\b/, /\bage\b/, /\bsocial\s+security\b/, /\bssn\b/, /\bnational\s+(id|insurance)\b/, /\bpassport\b/, /\btax\s+id\b/, /\bdriver'?s?\s+licen[cs]e\b/] },
+    { reason: 'Personal identifiers', patterns: [/\bdate\s+of\s+birth\b/, /\bbirth\s*date\b/, /\bage\b/, /\bsocial\s+security\b/, /\bssn\b/, /\bnational\s+(id|insurance)\b/, /\bpassport\b/, /\baadhaa?r\b/, /\bpan\s+(card|number|no)\b/, /\buan\s+(number|no)\b/, /\bvoter\s+id\b/, /\btax\s+id\b/, /\bdriver'?s?\s+licen[cs]e\b/] },
     { reason: 'Health', patterns: [/\b(illness|illnesses|surgery|surgeries|accident|hospitali[sz](ed|ation))\b/, /\bmedical\s+(conditions?|history|issues?|problems?)\b/, /\bhealth\s+(conditions?|issues?|problems?)\b/, /\bpregnan/] },
     { reason: 'Compensation', patterns: [/\bsalary\b/, /\bcompensation\b/, /\bpay\s+(expectation|rate|range)\b/, /\bexpected\s+(pay|ctc)\b/, /\bctc\b/, /\bwages?\b/] },
     { reason: 'Availability & relocation', patterns: [/\brelocat(e|ion)\b/, /\bnotice\s+period\b/, /\bwhen\s+can\s+you\s+start\b/, /\bavailab(le|ility)\s+to\s+start\b/, /\bwilling\s+to\s+(travel|work)\b/] },
@@ -576,7 +660,8 @@ var OriginFillFieldMapper = (() => {
    * Classify a field from its label and attribute hints.
    *
    * @param {{ label?: string, hints?: string[], control?: string, section?: string|null }} info
-   *   `control` is 'text', 'choice' (a set of options) or 'checkbox' (a single box)
+   *   `control` is 'text', 'choice' (a set of options) or 'checkbox' (a single box); `polar`:
+   *   Yes and No are what there is to pick from
    * @returns {{ fieldType: string|null, confidence: string }}
    */
   function classifyText({ label = '', ...rest }) {
@@ -596,11 +681,11 @@ var OriginFillFieldMapper = (() => {
     return result && result.fieldType ? result : classifyLabel({ label, ...rest });
   }
 
-  function classifyLabel({ label = '', hints = [], control = 'text', section = null, several = false }) {
+  function classifyLabel({ label = '', hints = [], control = 'text', section = null, several = false, polar = false }) {
     const labelText = stripSectionPrefix(normalizeText(label));
     const hintText = hints.map(hintToWords).filter(Boolean);
     const nothing = { fieldType: null, confidence: 'none' };
-    if (FOLLOW_UP.test(labelText)) return nothing;
+    if (FOLLOW_UP.test(labelText) || section === SOMEONE_ELSE) return nothing;
 
     // How the label is put: profile details don't answer "Do you live in this city?" or "Why…"
     const asked = labelText ? OriginFillQuestions.read(label) : [];
@@ -622,11 +707,11 @@ var OriginFillFieldMapper = (() => {
       const isLong = text.length > MAX_DATA_LABEL_LENGTH;
       for (const rule of DETECTION_RULES) {
         if (isLong && !QUESTION_FIELD_TYPES.has(rule.fieldType) && !(rule.long && text.length <= 2 * MAX_DATA_LABEL_LENGTH)) continue;
-        if (rule.controls ? !rule.controls.includes(control) : control === 'checkbox') continue;
+        if (rule.polar ? !polar && control !== 'checkbox' : rule.controls ? !rule.controls.includes(control) : control === 'checkbox') continue;
         if (rule.several && !several) continue;
         if (rule.labelOnly && source !== 'label') continue;
         if (rule.context && !rule.context.includes(section)) continue;
-        if (yesNo && !(rule.yesNo && (control === 'text' || QUESTION_FIELD_TYPES.has(rule.fieldType)))) continue;
+        if (yesNo && !rule.polar && !(rule.yesNo && (control === 'text' || QUESTION_FIELD_TYPES.has(rule.fieldType)))) continue;
         if (story && !rule.story) continue;
         if (rule.fieldType === 'previouslyEmployed' && (negative || asked.some(q => q.open))) continue;
         if (!rule.patterns.some(p => p.test(text))) continue;
@@ -647,19 +732,38 @@ var OriginFillFieldMapper = (() => {
         if (!fieldType) return nothing;
         // A hint alone is weaker, more so when the label says something we can't read
         const confidence = source === 'hint' ? (labelText ? 'low' : 'medium')
-          : isData && ((rule.doubt && rule.doubt.test(text)) || hasUnfamiliarWords(text)) ? 'low'
+          : isData && ((rule.doubt && rule.doubt.test(text)) || hasUnfamiliarWords(text, rule.words)) ? 'low'
           : 'high';
         return { fieldType, confidence };
       }
     }
 
-    return nothing;
+    return yesNo && !negative && !asked.some(q => q.open) && asksAboutThisEmployer(labelText) ? { fieldType: 'previouslyEmployed', confidence: 'high' } : nothing;
+  }
+
+  const NOT_A_NAME = /^(www\d*|jobs?|careers?|carriere|apply|applications?|recruit\w*|hiring|hire|talent\w*|people|hr|hrms|app|portal|my|work\w*|team|company|boards?|job-boards|external|global|online|secure|login|com|net|org|gov|edu|info|site|localhost)$/;
+
+  /**
+   * Whether a question is about having worked for the company whose form this is, going by the
+   * address: "Have you ever worked with Acme / Acme Labs?" on acme.example.com.
+   */
+  function asksAboutThisEmployer(text) {
+    const found = text.match(/\b(?:worked|employed)\s+((?:in|for|at|by|with)(?:\s*(?:\/|or|,)\s*(?:in|for|at|by|with))*)\s+(?:the\s+)?(.+)$/);
+    if (!found) return false;
+    const [, how, whom] = found;
+    const name = window.location.hostname.toLowerCase().split('.').slice(0, -1).filter(part => part.length >= 3 && !NOT_A_NAME.test(part))
+      .find(part => whom.replace(/[\s.&'-]/g, '').startsWith(part.replace(/-/g, '')));
+    if (!name) return false;
+    // "worked with Oracle databases" isn't about the company
+    const rest = whom.replace(/[\s.&'-]/g, '').slice(name.replace(/-/g, '').length);
+    return how !== 'with' || /^(?:$|[?,/(]|or|and|before|previously|inthepast|earlier|while|as|group|ltd|limited|inc|pvt|private|llc|llp|corp|company|india|technologies|solutions|services)/.test(rest);
   }
 
   // "Legal name (if different from above)": the profile has one of each
-  const OWN_DETAILS = /^(first|middle|last|full)Name$|^(address2?|fullAddress|city|state|zipCode|country|phone|email)$/;
+  const OWN_DETAILS = /^(first|middle|last|full)Name$|^(address2?|streetAddress|fullAddress|city|state|zipCode|country|phone|email)$/;
   const IF_DIFFERENT = /\bif\s+(it\s+is\s+|it['’]s\s+|this\s+is\s+)?(different|not\s+the\s+same)\b/;
 
+  const SOMEONE_ELSE = 'someoneElse'; // The part of a form about a referee, an emergency contact, your family
   // Counts even in brackets: "City (of birth)", "Phone (emergency contact)"
   const SOMEONE_ELSE_OR_BIRTH = /\b(emergency|referees?|guardian|spouse|nominee|father|mother|next\s+of\s+kin|birth|born)\b/;
 
@@ -681,7 +785,7 @@ var OriginFillFieldMapper = (() => {
    * @param {HTMLElement} element - Input, select, or textarea element
    * @returns {{ fieldType: string|null, profilePath: string|null, confidence: string, inputType: string }}
    */
-  function detectFieldType(element, label = element ? OriginFillDetector.getInputLabel(element) : '', { several = false } = {}) {
+  function detectFieldType(element, label = element ? OriginFillDetector.getInputLabel(element) : '', { several = false, polar = false, section = detectSectionContext(element).section } = {}) {
     if (!element) {
       return { fieldType: null, profilePath: null, confidence: 'none', inputType: 'unknown' };
     }
@@ -695,7 +799,6 @@ var OriginFillFieldMapper = (() => {
       element.getAttribute('autocomplete'),
       element.placeholder
     ].filter(Boolean);
-    const { section } = detectSectionContext(element);
 
     if (element.type === 'file') {
       const kind = uploadKind(element, label);
@@ -710,7 +813,7 @@ var OriginFillFieldMapper = (() => {
     const byType = { email: 'email', tel: 'phone', url: 'website' }[element.type];
     const { fieldType, confidence } = byType
       ? classifyTyped(byType, label, hints, section)
-      : classifyText({ label, hints, control, section, several });
+      : classifyText({ label, hints, control, section, several, polar });
 
     return fieldType
       ? createResult(fieldType, confidence, inputType)
@@ -723,6 +826,7 @@ var OriginFillFieldMapper = (() => {
    */
   function classifyTyped(byType, label, hints, section) {
     const nothing = { fieldType: null, confidence: 'none' };
+    if (section === SOMEONE_ELSE) return nothing;
     const named = classifyText({ label, section });
     if (named.fieldType === byType) return { fieldType: byType, confidence: hasDoubt(label, byType) ? 'low' : 'high' };
     if (named.fieldType) return named;
@@ -840,17 +944,21 @@ var OriginFillFieldMapper = (() => {
    * @returns {{ section: string, index: number|null }|null}
    */
   function sectionFromText(text) {
-    const t = normalizeText(text);
+    // "Experience (required)"
+    const t = normalizeText(text).replace(/[\s:–—-]*[([]?\b(required|optional)\b[)\]]?$/, '')
+      .replace(/[\s:–—#(-]*(?:entry|item|record)?\s*#?\s*(\d{1,2})\s*(?:of|\/)\s*\d{1,2}\)?$/, ' $1'); // "Educational Details : Entry 1 of 10"
     if (!t || t.length > 60) return null;
 
     const patterns = [
       // Not "Employment Application", the title of the whole form
       { section: 'work', re: /^((work|professional|job|relevant|previous|past|current|employment)\s*experience|((work|employment|job|career)\s+history)|((previous|past|current|recent)\s+)?employment(\s+(details?|record))?|experience)(\s+(details?|section|entry))?(\s*[#(]?\s*\d+\s*\)?)?$/ },
-      { section: 'education', re: /^(education(al)?|academic\s+(history|background|details?|qualifications?)|schools?(\s*\d+)?$)\b/ },
+      { section: 'education', re: /^(education(al)?|academic\s+(history|background|details?|qualifications?|records?)|qualifications?\s+details?|schools?(\s*\d+)?$)\b/ },
       { section: 'website', re: /^(websites?|web\s*address(es)?|web\s*sites?|links)\b/ },
       { section: 'language', re: /^languages?\b/ },
       { section: 'certification', re: /^(certifications?|licen[cs]es?)\b/ },
-      { section: 'skills', re: /^skills?\b/ }
+      { section: 'skills', re: /^(?:(?:technical|key|core|professional|it|computer|software|programming|primary|secondary|top|main|other|additional|relevant|functional|soft|hard|your|my)\s*(?:(?:&|\/|,|and|or)\s*)?)*skills?(?:\s*sets?)?\b/ },
+      // "First name" under these is somebody else's
+      { section: SOMEONE_ELSE, re: /^(((professional|personal|character|business|work|employment)\s+)?(references?|referees?)(\s*(\/|&|and|or)\s*referr?als?)?|emergency\s+contacts?|next\s+of\s+kin|nominees?|spouse|dependents?|family|(parents?|guardian|father|mother)('?s)?)(\s+(details?|information|info|members?|contacts?|person))*(\s*[#(]?\s*\d{1,2}\s*\)?)?$/ }
     ];
 
     for (const { section, re } of patterns) {
@@ -874,9 +982,10 @@ var OriginFillFieldMapper = (() => {
    * holds the e-mail or an upload is the whole form.
    */
   function sectionFromMarkup(el) {
-    const tokens = `${el.id || ''} ${el.getAttribute('class') || ''}`.split(/\s+/).filter(Boolean).map(token => token
+    const names = ['id', 'class', 'data-ui', 'data-section', 'data-testid', 'data-qa'].map(name => el.getAttribute(name) || '').join(' ');
+    const tokens = names.split(/\s+/).filter(Boolean).map(token => token
       .replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace(/_+/g, '-')
-      .replace(/-*\d+$/, '').replace(/-+(form|container|section|entry|entries|item|block|fields?|fieldset|row|group|wrapper|list|card)s?$/, ''));
+      .replace(/-*\d+$/, '').replace(/-+(form|container|section|entry|entries|item|block|fields?|fieldset|row|group|wrapper|list|card|detail)s?$/, ''));
     const part = PART_NAMES.find(({ re }) => tokens.some(token => re.test(token)));
     if (!part || el.querySelector('input[type="email"], input[type="file"], input[type="tel"]')) return null;
     return el.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1 ? part.section : null;
@@ -887,6 +996,14 @@ var OriginFillFieldMapper = (() => {
     workexperience: 'work', education: 'education', webaddress: 'website', websitepanelset: 'website',
     website: 'website', language: 'language', certification: 'certification'
   });
+
+  /** @type {WeakMap<Element, string>} Boxes known to hold one entry, whatever their heading says */
+  const _sections = new WeakMap();
+
+  /** Say what a box is for: the form that "Add Experience" opened holds a job. */
+  function markSection(box, section) {
+    _sections.set(box, section);
+  }
 
   /**
    * Determine whether an element belongs to a repeating section (work, education, websites…)
@@ -919,6 +1036,7 @@ var OriginFillFieldMapper = (() => {
     // 2. Walk up the ancestors
     let current = element.parentElement;
     for (let depth = 0; current && current !== document.body && depth < 15; depth++) {
+      if (_sections.has(current)) return { section: _sections.get(current), index: null, entry: null };
       const automationId = current.getAttribute('data-automation-id') || '';
       const entry = automationId.match(ENTRY_ID_PATTERN) || (current.id || '').match(ENTRY_ID_PATTERN);
       if (entry && !result.entry) remember(entry);
@@ -979,6 +1097,7 @@ var OriginFillFieldMapper = (() => {
   /** The one level of study a label names ("PG college" → 'master'), or null. */
   function levelNamed(label, labels) {
     const named = STUDY_LEVELS.filter(([, pattern]) => pattern.test(label));
+    if (/\bdiploma\s*(?:\/|,|&|\bor\b|\band\b)|(?:\/|,|&|\bor\b|\band\b)\s*diploma\b/i.test(label)) return null; // "Name of degree/diploma/certificate"
     if (named.length === 1 && !/\bor\s+(higher|above|equivalent)\b/i.test(label)) return named[0][0];
     return named.length === 0 && GRADUATION.test(label) && labels.some(l => /\bpost[\s-]?graduat|\bpg\b/i.test(l)) ? 'bachelor' : null;
   }
@@ -998,6 +1117,37 @@ var OriginFillFieldMapper = (() => {
     return !!(end && end.current);
   }
 
+  const TENTH = /\b(?:10th|x(?:th)?|ssc|sslc|matric\w*|class\s*10|std\.?\s*10|10\s*std)\b|^(?:secondary|high\s+school)\b/i;
+  const TWELFTH = /\b(?:12th|xii(?:th)?|hsc|inter(?:mediate)?|puc|class\s*12|std\.?\s*12|12\s*std|(?:higher|senior)\s+secondary|plus\s+two)\b|(?:^|\W)(?:10\s*)?\+\s*2\b/i;
+
+  /**
+   * The school a table calls "10th", "Graduation (B.Tech)" or "PG" at the start of a row.
+   * @param {string} name
+   * @param {Object} profile
+   * @returns {number|null} Its position; the number of schools when the profile has none like
+   *   it; null when the name says nothing about it
+   */
+  function schoolCalled(name, profile) {
+    const text = String(name || '').replace(/\b([a-z])\.\s?(?=[a-z]\b)/gi, '$1').replace(/\./g, ' ').replace(/\s+/g, ' ').trim(); // "S.S.C." → "SSC"
+    const schools = getEducationEntries(profile);
+    const find = (test) => { const at = schools.findIndex(test); return at < 0 ? schools.length : at; };
+    const course = (school) => `${school.degree || ''} ${school.fieldOfStudy || ''}`;
+    if (HIGHEST.test(text)) return highestSchool(profile);
+    // "12th / Diploma" is the one of them you did
+    const exams = [[TWELFTH, TENTH], [TENTH, TWELFTH]].filter(([own]) => own.test(text));
+    if (exams.length === 1) return find(school => exams[0][0].test(course(school)) || (/\bdiploma\b/i.test(text) && OriginFillFuzzyMatch.degreeLevel(course(school)) === 'diploma'));
+    if (/\bothers?\b|\b(?:additional|professional)\b/i.test(text)) return schools.length;
+    const levels = STUDY_LEVELS.filter(([, pattern]) => pattern.test(text)).map(([level]) => level);
+    if (levels.length === 0 && /^graduat(?:e|ion)\b|^degree$/i.test(text)) levels.push('bachelor');
+    const levelOf = (school) => OriginFillFuzzyMatch.degreeLevel(String(school.degree || ''));
+    if (levels.length === 1) return find(school => levelOf(school) === levels[0]);
+    const degrees = String(name || '').split(/\s*[/,&|()]\s*|\s+or\s+/i).map(part => OriginFillFuzzyMatch.degreeName(part, true)).filter(Boolean);
+    return degrees.length ? find(school => degrees.includes(OriginFillFuzzyMatch.degreeName(String(school.degree || '')))) : null;
+  }
+
+  /** Whether a table's name for a row is of a school leaving exam: "10th", "HSC / Intermediate". */
+  const isExam = (name) => TENTH.test(name) || TWELFTH.test(name) || /\b[sh]\.\s?s\.\s?c\b/i.test(name);
+
   /**
    * The position of the job or school a label names itself: "Previous employer", "UG college".
    * @param {Object} field
@@ -1007,10 +1157,18 @@ var OriginFillFieldMapper = (() => {
    *   the label doesn't say
    */
   function entryNamed(field, fields, profile) {
-    const labelOf = (f) => (OriginFillQuestions.whichOne(f.label) || { text: String(f.label || '') }).text;
+    // "Previous" and "Employer 2" at the start of a table's row
+    const inTable = (whose) => (new RegExp(`\\b${JOB_WORD}\\b`, 'i').test(whose) ? whose : whose.replace(/\s*\d*$/, number => ` company${number}`));
+    const labelOf = (f) => (f.whose ? inTable(f.whose) : (OriginFillQuestions.whichOne(f.label) || { text: String(f.label || '') }).text);
     const label = labelOf(field);
     if (!profile || !label) return null;
+    if (field.section === 'education' && field.whose) {
+      const at = schoolCalled(field.whose, profile);
+      if (at !== null && at >= getEducationEntries(profile).length) field.missingLevel = field.whose;
+      return at;
+    }
     if (field.section === 'education') {
+      if (field.fieldType === 'degree' && HIGHEST.test(label)) return highestSchool(profile);
       const level = levelNamed(label, fields.map(f => String(f.label || '')));
       if (!level) return null;
       const levels = getEducationEntries(profile).map(school => OriginFillFuzzyMatch.degreeLevel(String(school.degree || '')));
@@ -1033,6 +1191,8 @@ var OriginFillFieldMapper = (() => {
     if (LAST_JOB.test(label)) return same.some(f => CURRENT_JOB.test(labelOf(f))) ? before : 0;
     return null;
   }
+
+  const HIGHEST = /\bhighest\b|^education(al)?\s+background$/i;
 
   const ASKS_ANEW = /\?|^(what|when|which|where|how|please)\b/i;
   const ASKS_FOR_MORE = /\b(other|another|additional|more|else|previous|prior|former|last|second|before)\b/i;
@@ -1057,7 +1217,15 @@ var OriginFillFieldMapper = (() => {
       if (!list.includes(f.entry)) list.push(f.entry);
     });
 
-    const entryKey = (field) => `${field.fieldType}:${/Date$|Year$|Month$/.test(field.fieldType) ? OriginFillFormats.datePart(`${field.label || ''}`) || '' : ''}`;
+    // The level, the stream and the name of one degree are asked for one after another
+    const kindOf = (field) => {
+      if (/Date$|Year$|Month$/.test(field.fieldType)) return OriginFillFormats.datePart(`${field.label || ''}`) || '';
+      if (field.fieldType === 'institution') return asksForBoard(field.asks || field.label) ? 'board' : '';
+      // "CGPA" and "Percentage" beside each other are about one school
+      if (field.fieldType === 'gpa') return (/\b(cgpa|gpa|grade|marks|percent)|%/i.exec(field.asks || field.label || '') || [''])[0].toLowerCase().replace(/^(?:c?gpa|grade)$/, 'gpa').replace('%', 'percent');
+      return field.fieldType === 'degree' ? (/\b(level|background|highest|stream|type)\b/i.exec(field.label || '') || [''])[0].toLowerCase() : '';
+    };
+    const entryKey = (field) => `${field.fieldType}:${kindOf(field)}`;
 
     // Fields that don't say which entry they belong to: a kind of field coming round again
     // starts the next one. The month and year of one date are one entry's.
@@ -1066,12 +1234,16 @@ var OriginFillFieldMapper = (() => {
     fields.forEach(field => {
       if (field.fieldType && REPEATING.includes(field.section) && !hasIndex(field)) {
         const numbered = String(field.label || '').match(NUMBERED_ENTRY);
-        const named = field.entry ? null : entryNamed(field, fields, profile);
-        if (field.entry && entryOrder[field.section]) {
+        const named = field.entry && !field.whose ? null : entryNamed(field, fields, profile);
+        if (field.whose && named !== null) {
+          field.index = named; // "12th" and "Graduation" down the side of a table: each row speaks for itself
+          field.isNamed = true;
+        } else if (field.entry && entryOrder[field.section]) {
           field.index = entryOrder[field.section].indexOf(field.entry);
         } else if (named !== null) {
           // What follows belongs to the same job or school
           field.index = named;
+          field.isNamed = true;
           const entry = open[field.section] || (open[field.section] = { index: named, seen: new Set() });
           if (entry.index !== named) entry.seen.clear();
           entry.index = named;
@@ -1088,10 +1260,12 @@ var OriginFillFieldMapper = (() => {
           if (isQuestion && (entry.index > 0 || entry.seen.has(key))) {
             field.index = 0;
           } else {
-            if (entry.seen.has(key)) {
+            const isSameRow = !!field.line && field.line === entry.line; // Whatever comes twice in one row of a table
+            if (entry.seen.has(key) && !isSameRow) {
               entry.index++;
               entry.seen.clear();
             }
+            entry.line = field.line;
             entry.seen.add(key);
             field.index = entry.index;
           }
@@ -1179,20 +1353,25 @@ var OriginFillFieldMapper = (() => {
   }
 
   /**
-   * Total years of work experience, from the work history (overlapping jobs counted once).
+   * Total work experience, from the work history (overlapping jobs counted once).
    * @param {Object} profile
-   * @returns {number} Whole years, rounded down; 0 when unknown
+   * @returns {number} In months; 0 when unknown
    */
-  function totalExperienceYears(profile) {
+  function totalExperienceMonths(profile) {
     const now = new Date();
-    const toMonths = (date) => date.year * 12 + ((date.month || 1) - 1);
+    const today = { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() };
+    // "January to June" are six months: one that ends counts whole, unless its day is known
+    const toMonths = (date, days) => {
+      const length = new Date(date.year, date.month || 1, 0).getDate();
+      return date.year * 12 + ((date.month || 1) - 1) + (date.month ? Math.min(days, length) / length : 0);
+    };
     const order = dateOrderFor(profile);
     const ranges = getWorkEntries(profile).map(job => {
       const start = parseDate(job.startDate, order);
       if (!start || start.current || !start.year) return null;
       const end = job.isCurrent ? null : parseDate(job.endDate, order);
-      const endMonths = end && end.year && !end.current ? toMonths(end) : now.getFullYear() * 12 + now.getMonth();
-      return [toMonths(start), endMonths];
+      const last = end && end.year && !end.current ? end : today;
+      return [toMonths(start, (start.day || 1) - 1), toMonths(last, last.day || 31)];
     }).filter(r => r && r[1] > r[0]).sort((a, b) => a[0] - b[0]);
 
     let months = 0;
@@ -1202,8 +1381,14 @@ var OriginFillFieldMapper = (() => {
       if (end > from) months += end - from;
       cursor = Math.max(cursor, end);
     }
-    return Math.floor(months / 12);
+    return Math.floor(months + 0.01);
   }
+
+  /** The same in whole years, rounded down. */
+  const totalExperienceYears = (profile) => Math.floor(totalExperienceMonths(profile) / 12);
+
+  /** Whether a field asks when a job or a course ended. */
+  const isEnd = (field) => ['workEndDate', 'eduEndYear'].includes(field.fieldType);
 
   /**
    * All website URLs in the profile (portfolio + websites list), de-duplicated.
@@ -1255,13 +1440,22 @@ var OriginFillFieldMapper = (() => {
         const place = [p.city, p.state, p.country].map(s => String(s || '').trim()).filter(Boolean);
         return place.length ? place.join(', ') : undefined;
       }
+      case 'streetAddress':
+        return [p.address, p.address2].filter(Boolean).join(', ') || undefined;
       case 'fullAddress':
         return p.address ? [p.address, p.address2, p.city, [p.state, p.zipCode].filter(Boolean).join(' '), p.country].filter(Boolean).join(', ') : undefined;
       case 'referralSource':
         return app.referralSource;
       case 'previouslyEmployed':
         return app.previouslyEmployed;
-      case 'skills':
+      case 'skills': {
+        // Several written as one ("Java, SQL, Git") are still several
+        const skills = (Array.isArray(profile.skills) ? profile.skills : [profile.skills])
+          .flatMap(skill => String(skill || '').split(/\s*[,;|\n]\s*(?![^()]*\))/)).map(skill => skill.trim()).filter(Boolean);
+        const seen = new Set();
+        const own = skills.filter(skill => !seen.has(skill.toLowerCase()) && seen.add(skill.toLowerCase()));
+        return own.length ? own : undefined;
+      }
       case 'certifications':
         return Array.isArray(profile[fieldType]) && profile[fieldType].length ? profile[fieldType] : undefined;
     }
@@ -1279,6 +1473,8 @@ var OriginFillFieldMapper = (() => {
         case 'isCurrent': return !!work.isCurrent;
         case 'workStartDate': return isoDate(work.startDate, profile);
         case 'workEndDate': return work.isCurrent ? undefined : isoDate(work.endDate, profile);
+        case 'moreWork': return getWorkEntries(profile).length > i + 1;
+        case 'workPeriod': return periodText(work.startDate, work.isCurrent ? 'Present' : work.endDate, profile);
         case 'workBullets': {
           const bullets = (Array.isArray(work.bullets) ? work.bullets : [work.bullets]).filter(Boolean);
           return bullets.length ? bullets.join('\n') : work.description;
@@ -1301,6 +1497,19 @@ var OriginFillFieldMapper = (() => {
           const date = parseDate(edu.endYear, dateOrderFor(profile));
           return date && date.month ? MONTH_NAMES[date.month - 1] : undefined;
         }
+        case 'eduGraduated': return hasEnded(edu.endYear, profile);
+        case 'eduPursuing': {
+          const ended = hasEnded(edu.endYear, profile);
+          return ended === undefined ? undefined : !ended;
+        }
+        case 'eduResult': {
+          const ended = hasEnded(edu.endYear, profile);
+          return ended === undefined ? undefined : ended ? 'Pass' : 'Awaited';
+        }
+        case 'moreEducation': return getEducationEntries(profile).length > i + 1;
+        case 'eduPeriod': return periodText(edu.startYear, edu.endYear, profile);
+        case 'eduMostRecent': return i === latestSchool(profile);
+        case 'eduHighest': return i === highestSchool(profile);
         case 'eduLocation': return edu.location;
         case 'eduCity': return placeParts(edu.location).city;
         case 'eduState': return placeParts(edu.location).state;
@@ -1372,6 +1581,54 @@ var OriginFillFieldMapper = (() => {
     return [city, state].some(name => name && words.includes(` ${normalizeText(name)} `)) ? null : place.trim();
   }
 
+  /** The position of the school that ended last, or that you still go to. */
+  function latestSchool(profile) {
+    const ends = getEducationEntries(profile).map(({ startYear, endYear }) => {
+      const end = parseDate(endYear, dateOrderFor(profile));
+      if (end && end.year) return end.year * 12 + (end.month || 12);
+      return (end && end.current) || (!String(endYear || '').trim() && String(startYear || '').trim()) ? Infinity : 0;
+    });
+    return Math.max(0, ends.indexOf(Math.max(...ends)));
+  }
+
+  const LEVELS_DOWN = ['doctorate', 'master', 'bachelor', 'associate', 'diploma'];
+
+  /** The position of your highest degree. */
+  function highestSchool(profile) {
+    const ranks = getEducationEntries(profile).map(({ degree }) => LEVELS_DOWN.indexOf(OriginFillFuzzyMatch.degreeLevel(String(degree || ''))))
+      .map(rank => (rank < 0 ? LEVELS_DOWN.length : rank));
+    return Math.max(0, ranks.indexOf(Math.min(...ranks)));
+  }
+
+  /** Whether a box is for the university or board that gives the degree, not for the college. */
+  const asksForBoard = (label) => BOARD_OR_UNIVERSITY.test(firstClause(normalizeText(label)));
+
+  /** Whether a school gives degrees of its own: a university, a board, an IIT. */
+  const givesDegrees = (institution) => /\b(universit\w*|vishwa\s?vidyal\w*|vidyapee\w*|board|deemed|iiit\w*|iit\w*|nit\w*|iim\w*|iisc|bits|indian\s+institute|national\s+institute|institute\s+of\s+technology)\b/i.test(String(institution || ''));
+
+  /** A beginning and an end in one text: "Jul 2024 – Present". Undefined unless both are known. */
+  function periodText(start, end, profile) {
+    const written = [start, end].map(text => {
+      const date = parseDate(text, dateOrderFor(profile));
+      if (!date || (!date.year && !date.current)) return '';
+      return date.current ? 'Present' : [date.month ? MONTH_NAMES[date.month - 1].slice(0, 3) : '', date.year].filter(Boolean).join(' ');
+    });
+    return written.every(Boolean) && written[0] !== 'Present' ? written.join(' – ') : undefined;
+  }
+
+  /**
+   * Whether an end date lies in the past.
+   * @returns {boolean|undefined} Undefined when it doesn't say: none given, or only this year
+   */
+  function hasEnded(text, profile) {
+    const end = parseDate(text, dateOrderFor(profile));
+    if (!end || end.current || !end.year) return end && end.current ? false : undefined;
+    const today = new Date();
+    if (end.year !== today.getFullYear()) return end.year < today.getFullYear();
+    if (!end.month || end.month === today.getMonth() + 1) return undefined;
+    return end.month < today.getMonth() + 1;
+  }
+
   /** "Austin, TX, USA" → city, state and country, as far as it says. */
   function placeParts(location) {
     const parts = String(location || '').split(/\s*,\s*/).filter(Boolean);
@@ -1415,14 +1672,23 @@ var OriginFillFieldMapper = (() => {
         break;
       }
       case 'degree':
-        // One degree, one meaning: the first rule that fits
+        // One degree, one meaning: its full name, then the first rule that fits
+        if (OriginFillFuzzyMatch.degreeName(str)) out.push(OriginFillFuzzyMatch.degreeName(str));
         out.push(...(DEGREE_ALIASES.find(({ test }) => test.test(str)) || { aliases: [] }).aliases);
         break;
       case 'phoneType':
         addFrom(PHONE_TYPE_ALIASES);
         break;
+      case 'prefix':
+        // "Ms" stands for either in a list without them
+        if (/^dr\.?$/i.test(str)) out.push('Doctor');
+        else if (/^(mrs|miss)\.?$/i.test(str)) out.push('Ms');
+        break;
       case 'referralSource':
         addFrom(SOURCE_ALIASES);
+        break;
+      case 'eduResult':
+        out.push(...(str === 'Pass' ? ['Passed', 'Completed', 'Cleared', 'Qualified', 'Declared'] : ['Awaiting', 'Result Awaited', 'Awaiting Result', 'Pursuing', 'Appearing', 'In Progress', 'Pending', 'Not Declared']));
         break;
       case 'previouslyEmployed':
       case 'isCurrent':
@@ -1753,8 +2019,14 @@ var OriginFillFieldMapper = (() => {
     classifyText,
     getInputType,
     detectSectionContext,
+    markSection,
+    sectionFromMarkup,
+    isEnd,
     assignEntryIndexes,
+    SOMEONE_ELSE,
     sectionFromText,
+    schoolCalled,
+    isExam,
     resolveProfilePath,
     getFieldValue,
     resolveFieldValue,
@@ -1764,12 +2036,15 @@ var OriginFillFieldMapper = (() => {
     isOngoing,
     howMany,
     getWebsites,
+    totalExperienceMonths,
     totalExperienceYears,
     firstClause,
     getValueAliases,
     dialCodeForCountry,
     parseDate,
     allowsOtherOption,
+    asksForBoard,
+    givesDegrees,
     dateOrderFor,
     isoDate,
     findSavedAnswer,

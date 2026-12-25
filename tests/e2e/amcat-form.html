@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Candidate registration | Acme Careers</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 860px; margin: 24px auto; }
+  .line { display: flex; gap: 16px; margin: 10px 0; }
+  .line > .asks { width: 300px; flex: none; }
+  .pair { display: inline-block; margin-right: 12px; }
+  .pair label { display: block; font-size: 13px; }
+  .hint { font-size: 12px; color: #555; margin: 2px 0; }
+  .wrong { display: none; }
+  .month { position: absolute; background: #fff; border: 1px solid #888; padding: 6px; z-index: 4; }
+  .month td { cursor: pointer; padding: 2px 6px; }
+  .job { border-left: 3px solid #ccc; padding-left: 12px; }
+</style>
+</head>
+<body>
+<!--
+  A stand-in for a hiring company's registration on AMCAT (*.myamcat.com), written for these tests.
+  As on the real one: a question covers several boxes, each with a small name of its own; the next
+  job only opens when "Add experience" is answered with Yes; dates come from a calendar.
+-->
+<h1>Personal Information</h1>
+<form id="registration"></form>
+<script>
+const state = window.__mockState = { values: {}, jobs: [], isSent: false };
+const form = document.getElementById('registration');
+form.addEventListener('submit', (e) => { e.preventDefault(); state.isSent = true; });
+const make = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+const YEARS = Array.from({ length: 40 }, (_, i) => String(2030 - i));
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+let where = form; // Where the next question goes
+
+function line(asks, boxes, hint = '') {
+  const row = make(`<div class="line"><label class="asks">${asks}</label><div class="holds"></div></div>`);
+  row.lastElementChild.append(...[].concat(boxes));
+  if (hint) row.lastElementChild.append(make(`<p class="hint">${hint}</p>`));
+  row.lastElementChild.append(make('<div class="wrong">Please enter a valid value.</div>'));
+  where.append(row);
+  return row;
+}
+const named = (name, box) => { const pair = make(`<div class="pair"><label>${name}</label></div>`); pair.append(box); return pair; };
+const into = (target, key, box, read = (el) => el.value) => { ['input', 'change'].forEach(type => box.addEventListener(type, () => { target[key] = read(box); })); return box; };
+const text = (key, id, attributes = '', target = state.values) => into(target, key, make(`<input type="text" id="${id}" ${attributes}>`));
+const list = (key, id, options, target = state.values, first = 'Select') => into(target, key, make(`<select id="${id}"><option value="">${first}</option>${options.map((option, i) => `<option value="${i + 1}">${option}</option>`).join('')}</select>`), (el) => (el.value ? el.selectedOptions[0].textContent : ''));
+const choice = (key, name, options) => options.map((option, i) => { const box = make(`<span><input type="radio" name="${name}" id="${name}${i}" value="${i}"><label for="${name}${i}">${option}</label></span>`); box.firstElementChild.addEventListener('change', () => { state.values[key] = option; }); return box; });
+const ticks = (key, name, options) => options.map((option, i) => { const box = make(`<span><input type="checkbox" name="${name}[]" id="${name}${i}" value="${i}"><label for="${name}${i}">${option}</label></span>`); box.firstElementChild.addEventListener('change', () => { state.values[key] = [...form.querySelectorAll(`[name="${name}[]"]:checked`)].map(el => el.nextElementSibling.textContent); }); return box; });
+
+/** A date from a small calendar with lists for month and year; the box itself can't be typed in. */
+function date(target, key, id) {
+  const input = make(`<input type="text" id="${id}" readonly class="usesPicker">`);
+  input.addEventListener('focus', () => {
+    document.querySelectorAll('.month').forEach(other => other.remove());
+    const panel = make(`<div class="month datepicker"><select aria-label="month">${MONTHS.map((m, i) => `<option value="${i}">${m}</option>`).join('')}</select><select aria-label="year">${YEARS.map(y => `<option>${y}</option>`).join('')}</select><table><tbody></tbody></table></div>`);
+    const [months, years] = panel.querySelectorAll('select');
+    [months.value, years.value] = ['11', '2026'];
+    const draw = () => {
+      const [year, month] = [Number(years.value), Number(months.value)];
+      const cells = [...Array(new Date(year, month, 1).getDay()).fill(''), ...Array.from({ length: new Date(year, month + 1, 0).getDate() }, (_, i) => String(i + 1))];
+      const body = panel.querySelector('tbody');
+      body.replaceChildren();
+      for (let i = 0; i < cells.length; i += 7) {
+        const week = document.createElement('tr');
+        cells.slice(i, i + 7).forEach(day => { const cell = document.createElement('td'); cell.textContent = day; if (day) cell.addEventListener('click', () => { input.value = `${String(month + 1).padStart(2, '0')}/${day.padStart(2, '0')}/${year}`; target[key] = input.value; panel.remove(); }); week.append(cell); });
+        body.append(week);
+      }
+    };
+    [months, years].forEach(select => select.addEventListener('change', draw));
+    draw();
+    document.body.append(panel);
+  });
+  return input;
+}
+
+const must = '<span class="red">*</span>';
+line(`Name${must}`, [named(`First Name${must}`, text('first', 'txtFirst')), named('Middle Name', text('middle', 'txtMiddle')), named(`Last Name${must}`, text('last', 'txtLast'))], '(If you do not have a last name then enter dot.)');
+line(`Email Id${must}`, text('email', 'txtEmail'));
+line(`Mobile Number${must}`, text('mobile', 'txtMobile', 'maxlength="10"'));
+line(`Father's Name${must}`, [named(`First Name${must}`, text('fatherFirst', 'txtFatherFirst')), named('Middle Name', text('fatherMiddle', 'txtFatherMiddle')), named(`Last Name${must}`, text('fatherLast', 'txtFatherLast'))]);
+line(`Aadhaar Number${must}`, text('aadhaar', 'txtAadhaar', 'maxlength="12"'));
+line(`Address${must}`, text('address', 'txtAddress'));
+line(`Education Background${must}`, list('level', 'ddlEducation', ['10th', '12th', 'Diploma', 'Graduate', 'Post Graduate']));
+line(`Name of Degree${must}`, text('degree', 'txtDegree'));
+line(`Institute${must}`, text('institute', 'txtInstitute'));
+line(`Year of Passing${must}`, [named('Joining', list('joined', 'ddlFrom', YEARS)), named('Passing', list('passed', 'ddlTo', YEARS))]);
+line(`Result${must}`, list('result', 'ddlResult', ['Pass', 'Fail', 'Awaited']));
+line(`Which Indian languages can you understand and speak?${must}`, ticks('languages', 'chkLanguage', ['Hindi', 'Tamil', 'Telugu', 'Marathi']));
+line(`Work Experience Details${must}`, list('hasJobs', 'ddlWorked', ['Yes', 'No']));
+const jobs = document.createElement('div');
+form.append(jobs);
+const addJob = (n) => {
+  const job = {};
+  state.jobs.push(job);
+  const box = make('<div class="job"></div>');
+  jobs.append(box);
+  where = box;
+  line('Company Name', text('company', `txtCompany${n}`, '', job));
+  line('Designation', text('title', `txtRole${n}`, '', job));
+  line('Employment Period', [named('From', date(job, 'from', `dtFrom${n}`)), named('To', date(job, 'to', `dtTo${n}`))], 'In case you\'re currently working here, please enter current date.');
+  line('Last drawn Annual CTC', text('ctc', `txtCtc${n}`, '', job), 'Value should be numeric.');
+  if (n < 5) {
+    const more = line('Add experience', list('more', `ddlMore${n}`, ['Yes', 'No'], job));
+    more.querySelector('select').addEventListener('change', (e) => {
+      while (jobs.lastElementChild !== box) { jobs.lastElementChild.remove(); state.jobs.pop(); }
+      if (e.target.selectedOptions[0].textContent === 'Yes') setTimeout(() => addJob(n + 1), 100);
+    });
+  }
+};
+form.querySelector('#ddlWorked').addEventListener('change', (e) => { jobs.replaceChildren(); state.jobs.length = 0; if (e.target.selectedOptions[0].textContent === 'Yes') setTimeout(() => addJob(1), 100); });
+where = form;
+line(`Have you worked with Acme or any of its vendors before?${must}`, choice('workedHere', 'rdoVendor', ['Yes', 'No']));
+line(`Employee Id`, text('employee', 'txtEmployee'));
+line(`Please enter the text shown above${must}`, [make('<img alt="" width="100" height="30">'), text('letters', 'txtLetters')]);
+form.append(make('<button type="submit">Register</button>'));
+</script>
+</body>
+</html>

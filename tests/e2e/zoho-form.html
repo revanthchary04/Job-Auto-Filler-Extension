@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quality Analyst – Careers | Acme</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 820px; margin: 24px auto; }
+  .line { display: flex; gap: 16px; margin: 10px 0; }
+  .line > label { width: 200px; flex: none; }
+  .line > .value { flex: 1; display: flex; gap: 8px; flex-wrap: wrap; position: relative; }
+  .drawn { position: relative; border: 1px solid #999; min-width: 90px; }
+  .drawn [role="listbox"], .hints { position: absolute; top: 100%; left: 0; z-index: 4; background: #fff; border: 1px solid #999; max-height: 180px; overflow: auto; min-width: 140px; }
+  .closed { display: none; }
+  .chip { border: 1px solid #999; border-radius: 10px; padding: 0 8px; }
+  .entry { border: 1px solid #ddd; padding: 8px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<!--
+  A stand-in for an application on Zoho Recruit (*.zohorecruit.in), written for these tests. As on
+  the real form, the names stand to the left and aren't tied to their boxes, one name covers two or
+  four boxes, lists are drawn, and schools and jobs are added one block at a time.
+-->
+<main id="form"></main>
+<script>
+const state = window.__mockState = { values: {}, education: [], experience: [], skills: [], files: {}, presses: 0, isSent: false };
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const YEARS = Array.from({ length: 60 }, (_, i) => String(2030 - i));
+const make = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+const form = document.getElementById('form');
+
+/** A name on the left, its boxes on the right; nothing in the markup says they belong together. */
+function line(name, ...boxes) {
+  const row = make(`<div class="line"><label><span>${name}</span></label><div class="value"></div></div>`);
+  row.lastElementChild.append(...boxes);
+  return row;
+}
+function text(keep, { type = 'text', placeholder = '' } = {}) {
+  const input = type === 'area' ? make('<textarea></textarea>') : make(`<input type="${type}" placeholder="${placeholder}">`);
+  input.addEventListener('input', () => keep(input.value));
+  return input;
+}
+function tick(name, keep) {
+  const box = make(`<span><input type="checkbox"> <span>${name}</span></span>`);
+  box.firstElementChild.addEventListener('change', (e) => keep(e.target.checked));
+  return box;
+}
+/** A list made of plain elements; its options are only there while it's open. */
+function drawn(options, keep, { shows = '-None-', search = false, show = (option) => option } = {}) {
+  const box = make(`<div class="drawn"><div role="combobox" aria-haspopup="listbox" aria-expanded="false" tabindex="0"><span>${shows}</span></div><div class="menu closed">${search ? '<input type="text" placeholder="Search country with dial code">' : ''}<div role="listbox"></div></div></div>`);
+  const [head, menu] = box.children;
+  const list = menu.lastElementChild;
+  const close = () => { menu.classList.add('closed'); head.setAttribute('aria-expanded', 'false'); list.replaceChildren(); };
+  const fill = (typed) => list.replaceChildren(...options.filter(option => option.toLowerCase().includes(typed.toLowerCase())).map(option => {
+    const item = make(`<div role="option">${option}</div>`);
+    item.addEventListener('click', () => { head.firstElementChild.textContent = show(option); keep(option); close(); });
+    return item;
+  }));
+  head.addEventListener('click', () => { if (!menu.classList.contains('closed')) return close(); setTimeout(() => { menu.classList.remove('closed'); head.setAttribute('aria-expanded', 'true'); fill(''); }, 50); });
+  if (search) menu.firstElementChild.addEventListener('input', (e) => fill(e.target.value));
+  document.addEventListener('mousedown', (e) => { if (!box.contains(e.target)) close(); });
+  return box;
+}
+/** "Duration": month and year twice under one name. */
+const period = (entry) => ['fromMonth', 'fromYear', 'toMonth', 'toYear'].map((part, i) => drawn(i % 2 ? YEARS : MONTHS, (value) => { entry[part] = value; }, { shows: i % 2 ? 'Year' : 'Month' }));
+
+function section(name) {
+  const box = make(`<div role="region" aria-label="${name}"><h2>${name}</h2></div>`);
+  form.append(box);
+  return box;
+}
+
+// ─── Who you are ───
+const set = (name) => (value) => { state.values[name] = value; };
+section('Basic Info').append(
+  line('First Name', drawn(['Dr.', 'Mr.', 'Mrs.', 'Ms.', 'Prof.'], set('title')), text(set('first'))),
+  line('Last Name *', text(set('last'))),
+  line('Email *', text(set('email'))),
+  line('Mobile *', drawn(['Canada (+1)', 'India (+91)', 'Indonesia (+62)', 'United States (+1)'], set('code'), { shows: '(+1)', search: true, show: (option) => option.match(/\(.*/)[0] }), text(set('mobile'))));
+section('Address Information').append(
+  line('Street *', text(set('street'))), line('Zip/Postal Code *', text(set('zip'))), line('City *', text(set('city'))),
+  line('State/Province *', text(set('region'))), line('Country *', text(set('country'))));
+
+// ─── Skills: suggestions while you type; each one becomes a tag ───
+const KNOWN = ['advance python', 'python', 'python django', 'sql', 'sql server', 'mysql', 'css3', 'css', 'selenium', 'selenium webdriver'];
+function skillBox() {
+  const box = make('<div class="tags"><span class="chips"></span><input type="text" placeholder="Search and add skills"><ul class="hints closed"></ul></div>');
+  const [chips, input, hints] = box.children;
+  const add = (name) => {
+    if (!state.skills.includes(name)) {
+      state.skills.push(name);
+      chips.append(make(`<span class="chip"><span>${name}</span><button type="button" aria-label="Remove ${name}">×</button></span>`));
+    }
+    input.value = '';
+    hints.classList.add('closed');
+  };
+  input.addEventListener('input', () => setTimeout(() => {
+    const typed = input.value.trim().toLowerCase();
+    const found = typed.length > 1 ? KNOWN.filter(name => name.includes(typed)) : [];
+    hints.replaceChildren(...found.map(name => { const item = make(`<li>${name}</li>`); item.addEventListener('mousedown', (e) => { e.preventDefault(); add(name); }); return item; }));
+    hints.classList.toggle('closed', found.length === 0);
+  }, 150));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); add(input.value.trim()); } });
+  return box;
+}
+section('Professional Details').append(
+  line('Experience in Years', text(set('years'))), line('Current Job Title', text(set('role'))), line('Skill Set', skillBox()), line('Ref Contact No', text(set('reference'))));
+
+// ─── Schools and jobs: "Add" puts one more block here ───
+function blocks(name, kind, draw) {
+  const box = section(name);
+  const add = make(`<button type="button" aria-label="Add an entry to the ${name} section. ${state[kind].length} of 10 used">Add</button>`);
+  add.addEventListener('click', () => {
+    state.presses++;
+    const entry = {};
+    state[kind].push(entry);
+    const block = make('<div class="entry"></div>');
+    const remove = make('<button type="button">Remove</button>');
+    remove.addEventListener('click', () => { state[kind].splice(state[kind].indexOf(entry), 1); block.remove(); });
+    setTimeout(() => { block.append(...draw(entry), remove); add.before(block); }, 120);
+  });
+  box.append(add);
+}
+blocks('Educational Details', 'education', (entry) => [
+  line('Institute / School', text(v => { entry.school = v; })), line('Major / Department', text(v => { entry.major = v; })), line('Degree', text(v => { entry.degree = v; })),
+  line('Duration', ...period(entry)), line('', tick('Currently pursuing', v => { entry.pursuing = v; }))]);
+blocks('Experience Details', 'experience', (entry) => [
+  line('Occupation / Title', text(v => { entry.title = v; })), line('Company', text(v => { entry.company = v; })), line('Summary', text(v => { entry.summary = v; }, { type: 'area' })),
+  line('Work Duration', ...period(entry)), line('', tick('I currently work here', v => { entry.current = v; }))]);
+
+// ─── Files, and the letters in a picture ───
+const upload = (name) => {
+  const box = make('<div><input type="file"><span></span></div>');
+  box.firstElementChild.addEventListener('change', (e) => { state.files[name] = e.target.files[0].name; box.lastElementChild.textContent = e.target.files[0].name; });
+  return box;
+};
+section('Attachment Information').append(line('Photo', upload('photo')), line('Resume', upload('resume')), line('CAPTCHA *', make('<img alt="Letters to type" width="90" height="30">'), text(set('captcha'), { placeholder: 'Enter the text shown above' })));
+const send = make('<button type="button">Submit Application</button>');
+send.addEventListener('click', () => { state.isSent = true; });
+form.append(send);
+</script>
+</body>
+</html>

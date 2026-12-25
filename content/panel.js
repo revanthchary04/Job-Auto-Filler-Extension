@@ -165,7 +165,7 @@ var OriginFillPanel = (() => {
     .answers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 4px 9px; }
     .chip {
       height: 26px; padding: 0 12px; border-radius: 999px; cursor: pointer;
-      border: 1px solid var(--stroke); background: var(--sheen), var(--glass-soft); box-shadow: var(--edge);
+      border: 1px solid var(--stroke); background: var(--sheen), var(--tile); box-shadow: var(--edge), 0 0 0 1px var(--hairline);
       font: 600 12px/1 var(--font); color: var(--text);
       transition: transform 160ms var(--spring), background-color 160ms;
     }
@@ -173,6 +173,8 @@ var OriginFillPanel = (() => {
     .chip:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
     .chip.primary { color: #fff; border-color: transparent; background: linear-gradient(135deg, var(--blue), var(--violet) 120%); }
     .chip:disabled { opacity: 0.55; cursor: default; transform: none; }
+    .chip.entry { height: auto; min-height: 26px; padding: 6px 12px; line-height: 1.25; text-align: left; }
+    .turn-text { font-size: 11.5px; color: var(--muted); margin: 3px 0 7px; padding: 0 4px; }
     .chip-input {
       flex: 1 1 140px; min-width: 0; height: 26px; padding: 0 10px; border-radius: 999px; box-sizing: border-box;
       border: 1px solid var(--stroke); background: var(--glass-soft); color: var(--text); font: 500 12px/1 var(--font);
@@ -200,7 +202,7 @@ var OriginFillPanel = (() => {
   /**
    * Create the panel (hidden until show() is called).
    * @param {{ onFill: Function, onCancel: Function, onRestore: Function, onDismissRecovery: Function,
-   *   onOpenSettings: Function, onAnswer: Function }} handlers
+   *   onOpenSettings: Function, onAnswer: Function, onPickEntry: Function }} handlers
    */
   function mount(handlers) {
     _handlers = handlers || {};
@@ -476,7 +478,8 @@ var OriginFillPanel = (() => {
       return;
     }
 
-    if ((report.results || []).length === 0) {
+    const turns = report.turns || [];
+    if ((report.results || []).length === 0 && turns.length === 0) {
       openCard('report', `
         <div class="row"><div class="title">Nothing filled</div><button class="icon-btn" id="close" aria-label="Close">✕</button></div>
         <p class="muted">OriginFill didn't recognise the fields on this page${report.unrecognizedCount ? ` (${report.unrecognizedCount} looked at)` : ''}. If they're ordinary questions like name or email, please report the site: turn on <b>Debug logging</b> in Settings, try again, and send the [OriginFill] lines from the console.</p>
@@ -511,6 +514,7 @@ var OriginFillPanel = (() => {
     `);
 
     const lists = card.querySelector('#lists');
+    turns.forEach(turn => lists.appendChild(renderTurn(turn)));
     if (review.length) lists.appendChild(renderList('Needs a look', review));
     if (skipped.length) lists.appendChild(renderList('Fill these yourself', skipped));
 
@@ -554,6 +558,50 @@ var OriginFillPanel = (() => {
     });
     frag.appendChild(ul);
     return frag;
+  }
+
+  const KINDS = Object.freeze({ work: ['job', 'jobs'], education: ['school', 'schools'] });
+
+  /**
+   * A form with room for one job or school that only the person can save: which one is in it,
+   * what comes next, and a button for each to put in instead.
+   * @param {{ section: string, turn: number, entries: Array<{ name: string, isIn: boolean }> }} turn
+   */
+  function renderTurn({ section, turn, entries }) {
+    const [one, many] = KINDS[section];
+    const isAllIn = turn >= entries.length;
+    const isLast = entries.every(({ isIn }, i) => isIn || i === turn);
+    const box = document.createElement('div');
+    box.className = 'turn';
+    box.dataset.section = section;
+    box.innerHTML = '<div class="section-title"></div><p class="turn-text"></p><div class="answers"></div>';
+    box.querySelector('.section-title').textContent = `One ${one} at a time`;
+    box.querySelector('.turn-text').textContent = isAllIn
+      ? `${entries.length === 2 ? 'Both' : `All ${entries.length}`} of your ${many} went in here. Pick one to put it in again:`
+      : isLast ? `That's the last of your ${entries.length} ${many}. Pick another to put it in instead:`
+        : 'Save it on the page, then press Autofill again for the next one. Or pick which one goes in:';
+
+    const chips = box.querySelector('.answers');
+    const hint = document.createElement('span');
+    hint.className = 'answers-hint';
+    entries.forEach(({ name, isIn }, i) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `chip entry${i === turn ? ' primary' : ''}`;
+      chip.textContent = `${isIn ? '✓ ' : ''}${name}`;
+      chip.title = i === turn ? 'In the form now' : isIn ? 'Went in before' : 'Put this one in';
+      chip.setAttribute('aria-pressed', String(i === turn));
+      onPress(chip, async () => {
+        chips.querySelectorAll('button').forEach(el => { el.disabled = true; });
+        hint.textContent = 'Filling…';
+        if (await _handlers.onPickEntry(section, i)) return;
+        hint.textContent = 'Couldn\'t change it — reload the page and try again';
+        chips.querySelectorAll('button').forEach(el => { el.disabled = false; });
+      });
+      chips.appendChild(chip);
+    });
+    chips.appendChild(hint);
+    return box;
   }
 
   /**

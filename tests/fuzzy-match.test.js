@@ -1,7 +1,7 @@
 /** Which entry of a list says the same as an answer — and when none does. */
 loadContentScripts();
 
-const { pickOption, pickOtherOption, isSameText, normalize, readAmount, levenshteinDistance } = OriginFillFuzzyMatch;
+const { pickOption, pickOtherOption, isSameText, normalize, readAmount, levenshteinDistance, degreeName } = OriginFillFuzzyMatch;
 const options = (texts) => texts.map(text => ({ el: text, text }));
 
 /** The option picked for an answer with its usual aliases, or null. */
@@ -202,6 +202,12 @@ describe('Cities', () => {
     [['Jaipur', 'Jodhpur'], 'Udaipur', { country: 'India' }, null]
   ])('%j, %s → %s', (texts, answer, place, expected) => expect(pick(texts, answer, 'city', place)).toBe(expected));
 
+  it.each([
+    ['Hyderabad', 'exact'], ['Hyderabad, Telangana, India', 'exact'], ['Hyderabad, India', 'exact'], ['Hyderabad (Gachibowli), Telangana, India', 'high'], ['Hyderabad - Secunderabad', 'medium']
+  ])('%s: how sure', (text, confidence) => {
+    expect(pickOption(options([text]), ['Hyderabad'], { fieldType: 'city', place: india }).confidence).toBe(confidence);
+  });
+
   it('"Where are you located?" takes the country when no city is offered', () => {
     const place = { ...india, whole: true };
     expect(pick(['India', 'United States', 'Other'], 'Hyderabad, Telangana, India', 'currentLocation', place)).toBe('India');
@@ -236,8 +242,24 @@ describe('Degrees', () => {
     [["Bachelor's degree or equivalent", "Master's degree or higher"], 'B.Tech', "Bachelor's degree or equivalent"],
     [['Bachelor of Technology (B.Tech)', 'Bachelor of Science (B.Sc)'], 'B.Tech', 'Bachelor of Technology (B.Tech)'],
     [['10th', '12th', 'Graduate', 'Post Graduate'], 'B.Tech', 'Graduate'],
-    [['Under Graduate', 'Post Graduate'], 'M.Tech', 'Post Graduate']
+    [['Under Graduate', 'Post Graduate'], 'M.Tech', 'Post Graduate'],
+    [['BA - Bachelor of Arts', 'BE - Bachelor of Engineering', 'BT - Bachelor of Technology'], 'B.Tech', 'BT - Bachelor of Technology'],
+    [['BE - Bachelor of Engineering', 'BSN - Bachelor of Science in Nursing', 'BS - Bachelor of Science'], 'B.Sc', 'BS - Bachelor of Science'],
+    [['Master of Science', 'Master of Technology'], 'MTech in CSE', 'Master of Technology'],
+    [['Bachelor of Engineering', 'Bachelor of Technology'], 'B.E.', 'Bachelor of Engineering']
   ])('%j, %s → %s', (texts, answer, expected) => expect(pick(texts, answer, 'degree')).toBe(expected));
+
+  it.each([
+    ['B.Tech', 'Bachelor of Technology'], ['BTech in CSE', 'Bachelor of Technology'], ['Bachelors of Technology', 'Bachelor of Technology'], ["Bachelor's degree in Arts", 'Bachelor of Arts'],
+    ['Master of Science, Physics', 'Master of Science'], ['MBA', 'Master of Business Administration'], ['Ph.D.', 'Doctor of Philosophy'], ['LL.B', 'Bachelor of Laws'],
+    ['Intermediate', null], ['Diploma', null], ['Bachelor', null], ['BPO', null], ['', null]
+  ])('%s is a %s', (text, name) => expect(degreeName(text)).toBe(name));
+
+  it('one in a subject of its own is another degree, when all of it counts', () => {
+    expect(degreeName('Bachelor of Science in Nursing')).toBe('Bachelor of Science');
+    expect(degreeName('Bachelor of Science in Nursing', true)).toBe('Bachelor of Science in Nursing');
+    expect([degreeName('BTech', true), degreeName('BTech in CSE', true)]).toEqual(['Bachelor of Technology', null]);
+  });
 });
 
 describe('Colleges, subjects, companies', () => {

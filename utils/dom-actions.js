@@ -46,6 +46,36 @@ var OriginFillDom = (() => {
   // ─── Visibility & Text ─────────────────────────────────────────
 
   /**
+   * Wait until the page has stopped changing for a moment.
+   * @param {{ still?: number, timeout?: number }} [options] - Milliseconds without a change, and
+   *   how long to wait for them
+   * @returns {Promise<void>}
+   */
+  function quiet({ still = 300, timeout = 2000 } = {}) {
+    return new Promise(resolve => {
+      let pause = null;
+      let limit = null;
+      let observer = null;
+      const finish = () => {
+        clearTimeout(pause);
+        clearTimeout(limit);
+        observer.disconnect();
+        resolve();
+      };
+      const wait = () => {
+        clearTimeout(pause);
+        pause = setTimeout(finish, still);
+      };
+      observer = new MutationObserver(wait);
+      observer.observe(document.documentElement, {
+        childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-expanded', 'aria-busy']
+      });
+      limit = setTimeout(finish, timeout);
+      wait();
+    });
+  }
+
+  /**
    * Whether an element is rendered and visible to the user.
    * Opacity is deliberately ignored: portals often hide native checkboxes/radios behind styled
    * replacements, and those inputs still need to be filled.
@@ -644,6 +674,7 @@ var OriginFillDom = (() => {
   return Object.freeze({
     delay,
     waitFor,
+    quiet,
     isVisible,
     isInSight,
     getText,
@@ -653,6 +684,7 @@ var OriginFillDom = (() => {
     blur,
     click,
     pressKey,
+    withoutSubmitting,
     typeText,
     searchText,
     setNativeValue,
@@ -665,6 +697,7 @@ var OriginFillDom = (() => {
     selectNativeOption,
     commitSelect,
     sketch,
+    parentOf,
     deepQueryAll,
     base64ToFile,
     attachFile

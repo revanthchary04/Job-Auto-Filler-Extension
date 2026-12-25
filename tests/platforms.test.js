@@ -32,7 +32,8 @@ describe('Job platforms', () => {
     const matches = manifest.content_scripts[0].matches;
     expect(matches).toContain('*://*.bamboohr.com/careers*');
     expect(matches).toContain('*://*.oraclecloud.com/hcmUI/CandidateExperience/*');
-    expect(matches.some(m => m === '*://*.bamboohr.com/*' || m === '*://*.oraclecloud.com/*')).toBe(false);
+    expect(matches).toContain('*://careers.oracle.com/*');
+    expect(matches.some(m => ['*://*.bamboohr.com/*', '*://*.oraclecloud.com/*', '*://*.oracle.com/*'].includes(m))).toBe(false);
   });
 });
 

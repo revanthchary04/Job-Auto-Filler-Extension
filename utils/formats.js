@@ -42,6 +42,12 @@ var OriginFillFormats = (() => {
     return found.length === 1 ? found[0] : null;
   }
 
+  /** The number of a month written by its name ("Jul", "July"), or 0. */
+  function monthOf(text) {
+    const name = String(text || '').trim().toLowerCase().replace(/\.$/, '');
+    return MONTH_NAMES.findIndex(m => m.toLowerCase() === name || m.slice(0, 3).toLowerCase() === name || (name === 'sept' && m === 'September')) + 1;
+  }
+
   const hasDateFormat = (input) => [input.placeholder, input.getAttribute('data-date-format'), input.getAttribute('data-format'), input.getAttribute('aria-placeholder')]
     .some(hint => DATE_FORMAT.test(hint || ''));
 
@@ -82,15 +88,22 @@ var OriginFillFormats = (() => {
     return { year: day.getFullYear(), month: day.getMonth() + 1, day: day.getDate() };
   }
 
+  /** The last day of a month, or today in the month we're in. */
+  function lastDayOf(year, month) {
+    const now = new Date();
+    return now.getFullYear() === year && now.getMonth() + 1 === month ? now.getDate() : new Date(year, month, 0).getDate();
+  }
+
   /**
    * How a date goes into one box.
    * @param {HTMLInputElement} input
    * @param {{ year: number, month?: number, day?: number }} date
-   * @param {{ order?: 'mdy'|'dmy', part?: string|null }} [options] - order: how this person writes dates,
-   *   used when the box doesn't say; part: see datePart
+   * @param {{ order?: 'mdy'|'dmy', part?: string|null, ends?: boolean }} [options] - order: how this
+   *   person writes dates, used when the box doesn't say; part: see datePart; ends: something ended
+   *   then, so a day that isn't known is the month's last and January to June are six months
    * @returns {{ text: string, note: string }}
    */
-  function dateFor(input, date, { order = 'mdy', part = null } = {}) {
+  function dateFor(input, date, { order = 'mdy', part = null, ends = false } = {}) {
     const year = String(date.year);
     const missing = [];
     const month = () => {
@@ -99,7 +112,7 @@ var OriginFillFormats = (() => {
     };
     const day = () => {
       if (!date.day) missing.push('day');
-      return two(date.day || 1);
+      return two(date.day || (ends && date.month ? lastDayOf(date.year, date.month) : 1));
     };
     const done = (text) => ({ text, note: missing.length ? `Your profile has no ${missing.join(' or ')} for this — please check` : '' });
 
@@ -149,18 +162,53 @@ var OriginFillFormats = (() => {
     [/\bdays?\b/i, 1], [/\bweeks?\b/i, 7], [/\bmonths?\b/i, 30], [/\byears?\b|\byrs?\b/i, 365]
   ];
   const TIME = new Set([1, 7, 30, 365]);
+  const MONTHS_IN = { 30: 1, 365: 12 }; // A year is 12 months, not 365/30
 
   /** "Notice Period (in days)", "CTC (lakhs)": the unit is there already, only the number is missing. */
   const namesUnit = (label) => /\bin\s+(days|weeks|months|years|lakhs?|lacs?|lpa)\b|\(\s*(days|weeks|months|years|lakhs?|lacs?|lpa)\s*\)/i.test(label || '');
+
+  const CURRENCIES = Object.freeze({
+    IN: ['INR', 'Indian Rupee', 'Rupee', '₹', 'Rs'], US: ['USD', 'US Dollar', 'United States Dollar', '$'], GB: ['GBP', 'British Pound', 'Pound Sterling', '£'],
+    EU: ['EUR', 'Euro', '€'], CA: ['CAD', 'Canadian Dollar'], AU: ['AUD', 'Australian Dollar'], NZ: ['NZD', 'New Zealand Dollar'], SG: ['SGD', 'Singapore Dollar'],
+    AE: ['AED', 'UAE Dirham', 'Dirham'], SA: ['SAR', 'Saudi Riyal', 'Riyal'], QA: ['QAR', 'Qatari Riyal'], JP: ['JPY', 'Japanese Yen', 'Yen', '¥'], CH: ['CHF', 'Swiss Franc'],
+    PK: ['PKR', 'Pakistani Rupee'], BD: ['BDT', 'Bangladeshi Taka'], LK: ['LKR', 'Sri Lankan Rupee'], NP: ['NPR', 'Nepalese Rupee'], PH: ['PHP', 'Philippine Peso'],
+    MY: ['MYR', 'Malaysian Ringgit'], ZA: ['ZAR', 'South African Rand'], NG: ['NGN', 'Nigerian Naira'], KE: ['KES', 'Kenyan Shilling'], IE: ['EUR', 'Euro', '€'], DE: ['EUR', 'Euro', '€'],
+    FR: ['EUR', 'Euro', '€'], NL: ['EUR', 'Euro', '€'], ES: ['EUR', 'Euro', '€'], IT: ['EUR', 'Euro', '€']
+  });
+  const PAID_BY = [
+    [/\b(?:hour(?:ly)?|hr)\b/i, ['Hourly', 'Per Hour', 'Hour']],
+    [/\b(?:month(?:ly)?|p\.?\s?m\.?)(?![a-z])/i, ['Monthly', 'Per Month', 'Month']],
+    [/\b(?:week(?:ly)?)\b/i, ['Weekly', 'Per Week', 'Week']],
+    [/./, ['Annual', 'Annually', 'Yearly', 'Per Annum', 'Per Year', 'Annum', 'Year']]
+  ];
+
+  /**
+   * What the lists beside a salary should say: its currency, or what it is paid by.
+   * @param {'currency'|'period'} part
+   * @param {string} answer - "12 LPA", "$90,000", "25000 per month"
+   * @param {string} [country] - Where the person lives
+   * @returns {string[]} Best wording first; empty when it can't be told
+   */
+  function moneyWords(part, answer, country) {
+    if (part === 'period') return PAID_BY.find(([pattern]) => pattern.test(answer))[1];
+    const named = Object.values(CURRENCIES).find(([code]) => new RegExp(`\\b${code}\\b`, 'i').test(answer));
+    if (named) return named;
+    if (/₹|\brs\b|\blpa\b|\blakhs?\b|\bcrores?\b/i.test(answer)) return CURRENCIES.IN;
+    if (/€/.test(answer)) return CURRENCIES.EU;
+    if (/£/.test(answer)) return CURRENCIES.GB;
+    const home = OriginFillQuestions.countryOf(country);
+    return (home && CURRENCIES[home.code]) || (/\$/.test(answer) ? CURRENCIES.US : []);
+  }
 
   /**
    * An amount as a plain number, in the unit the label names: "12 LPA" is 12 for "CTC (in
    * lakhs)" and 1200000 for "Annual salary in INR"; "30 days" is 1 for "Notice (in months)".
    * @param {string} value
    * @param {string} label
+   * @param {{ inFull?: boolean }} [options] - The box is for a bare sum of money: "4.2 LPA" is 420000
    * @returns {{ text: string, note: string }|null} null when the value isn't an amount
    */
-  function numberFor(value, label) {
+  function numberFor(value, label, { inFull = false } = {}) {
     const outOf = String(value).match(/^\s*(\d+(?:\.\d+)?)\s*(?:\/|out\s+of)\s*\d+(?:\.\d+)?\s*$/i); // "8.6/10"
     if (outOf) return { text: outOf[1], note: '' };
     const amount = OriginFillFuzzyMatch.readAmount(value);
@@ -172,21 +220,39 @@ var OriginFillFormats = (() => {
 
     const isTime = amount.kind === 'time';
     const asked = LABEL_UNITS.find(([pattern, factor], i) => pattern.test(label || '') && (isTime ? i >= 5 && TIME.has(factor) : i < 5));
+    if (asked && MONTHS_IN[amount.factor] && MONTHS_IN[asked[1]]) return { text: plain(own * MONTHS_IN[amount.factor] / MONTHS_IN[asked[1]]), note: '' };
     if (asked) return { text: plain(total / asked[1]), note: '' };
+    if (inFull && amount.kind === 'money') return { text: plain(total), note: '' };
     return { text: plain(own), note: `Entered ${plain(own)} for "${value}" — please check the unit` };
   }
 
   /**
+   * Experience for two boxes, whole years and the months over: "3.5 years" is 3 and 6.
+   * @param {string} text - "3", "3.5 years", "3 years 4 months", "40 months"
+   * @returns {{ year: number, month: number }|null} null when it isn't an amount of time
+   */
+  function yearsAndMonths(text) {
+    const amount = OriginFillFuzzyMatch.readAmount(text);
+    if (!amount) return null;
+    const perUnit = amount.kind === 'number' ? 12 : amount.kind === 'time' && MONTHS_IN[amount.factor];
+    if (!perUnit) return null;
+    const [, over = 0] = String(text).match(/\d\s*(?:y|yrs?|years?)\b\D*(\d{1,2})\s*(?:m|mos?|mths?|months?)\b/i) || [];
+    const all = Math.round(amount.min / amount.factor * perUnit) + Number(over);
+    return { year: Math.floor(all / 12), month: all % 12 };
+  }
+
+  /**
    * "8.6" for a box that asks for a percentage, or "82%" for a number box that asks for a GPA.
+   * @param {boolean} [hasOther] - Whether the other kind of grade has a box of its own beside this one
    * @returns {string} What to tell the person; '' when the grade fits
    */
-  function wrongScale(grade, label, element) {
+  function wrongScale(grade, label, element, hasOther = false) {
     const wantsPercent = /\bpercent(age)?s?\b|%|\bmarks\b/i.test(label);
     const wantsPoints = /\bc?gpa\b|\bgrade\s+point\b/i.test(label);
     if (wantsPercent === wantsPoints) return ''; // either will do, or it doesn't say
     const isPercent = /%|\bper\s?cent|(?:\/|\bout\s+of)\s*100\b/i.test(grade) || (/^\s*\d{2,3}(\.\d+)?\s*$/.test(grade) && parseFloat(grade) > 10);
     if (wantsPercent && !isPercent) return `This asks for a percentage; your profile has "${grade}"`;
-    return wantsPoints && isPercent && element && wantsNumber(element) ? `This asks for a GPA; your profile has "${grade}"` : '';
+    return wantsPoints && isPercent && (hasOther || (element && wantsNumber(element))) ? `This asks for a GPA; your profile has "${grade}"` : '';
   }
 
   // ─── Phone numbers ─────────────────────────────────────────────
@@ -227,7 +293,8 @@ var OriginFillFormats = (() => {
     const hint = `${label} ${input.placeholder || ''}`;
     const digitsOnly = wantsNumber(input) || /\b(10|ten)[\s-]*digits?\b|\bdigits\s+only\b|\bonly\s+(digits|numbers)\b/i.test(hint) || /^\s*\d{8,12}\s*$/.test(input.placeholder || '');
     const withoutCode = hasCodeList || digitsOnly || /\bwithout\s+(the\s+)?(country|dial\w*|area)?\s*code\b/i.test(hint) || (input.maxLength > 0 && input.maxLength < whole.length);
-    const forms = digitsOnly ? [bare, national] : withoutCode ? [national, bare] : [whole, whole.startsWith('+') ? `+${digitsOf(whole)}` : '', national, bare];
+    // With its code elsewhere, plain digits are what every form takes: "98765 43210" is too long for some
+    const forms = digitsOnly || withoutCode ? [bare, national] : [whole, whole.startsWith('+') ? `+${digitsOf(whole)}` : '', national, bare];
     return [...new Set(forms)].filter(form => form && !(input.maxLength > 0 && form.length > input.maxLength));
   }
 
@@ -253,14 +320,18 @@ var OriginFillFormats = (() => {
 
   return Object.freeze({
     hasDateFormat,
+    monthOf,
     datePart,
     datePartOfOptions,
     dateWordings,
     dateAfter,
+    lastDayOf,
     dateFor,
     wantsNumber,
     namesUnit,
     numberFor,
+    moneyWords,
+    yearsAndMonths,
     wrongScale,
     nationalNumber,
     phoneForms,

@@ -295,6 +295,18 @@
     return true;
   }
 
+  /**
+   * Put another job or school in a form that has room for one, as picked in the report.
+   * @returns {Promise<boolean>}
+   */
+  async function pickEntry(section, index) {
+    await loadState();
+    detection = Detector.detect();
+    const report = await Filler.fillTurn({ section, index }, activeProfile, portalType());
+    if (report) Panel.showReport(report, Filler.getLastReport().elements);
+    return !!report;
+  }
+
   // ─── "Auto-fill Each New Page" ─────────────────────────────────
 
   let autoFillTimer = null;
@@ -395,7 +407,8 @@
       onRestore: startRestore,
       onDismissRecovery: dismissRestore,
       onOpenSettings: (section) => send(Messages.OPEN_SETTINGS, { section: section || 'personal' }),
-      onAnswer: answerQuestion
+      onAnswer: answerQuestion,
+      onPickEntry: pickEntry
     });
   }
 
@@ -440,7 +453,11 @@
     }
 
     const wasSent = Detector.applicationWasSent(pageInfo.fieldCount);
-    if (wasSent && !sentShown) Guard.applicationSent();
+    if (wasSent && !sentShown) {
+      Guard.applicationSent();
+      OriginFillTurns.forget();
+      send(Messages.KEEP_TURNS, { url: window.location.href, turns: null });
+    }
     sentShown = wasSent;
 
     if (isLate) {
@@ -461,8 +478,9 @@
   chrome.runtime.onMessage.addListener(onMessage);
   Filler.watchPerson();
 
-  const ready = loadState().then(() => {
+  const ready = Promise.all([loadState(), send(Messages.FIND_TURNS, { url: window.location.href })]).then(([, found]) => {
     if (!running) return;
+    OriginFillTurns.resume(found && found.turns);
     guardAnswers();
     Observer.start({ portalType: portalType(), onLook });
     OriginFillLogger.success(`Watching ${Detector.getPortalDisplayName(detection.type)} (${detection.confidence} confidence)`);

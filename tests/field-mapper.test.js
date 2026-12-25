@@ -5,9 +5,13 @@ const path = require('path');
 const constantsPath = path.join(__dirname, '../utils/constants.js');
 const mapperPath = path.join(__dirname, '../utils/field-mapper.js');
 const detectorPath = path.join(__dirname, '../content/detector.js');
+const domPath = path.join(__dirname, '../utils/dom-actions.js');
+const tablesPath = path.join(__dirname, '../content/portals/tables.js');
 
 // Evaluate the scripts in the global scope
 loadExtensionScript(constantsPath);
+loadExtensionScript(domPath);
+loadExtensionScript(tablesPath);
 loadExtensionScript(detectorPath);
 loadExtensionScript(mapperPath);
 

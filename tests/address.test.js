@@ -10,6 +10,8 @@ describe('Pages of the same application', () => {
     ['https://acme.taleo.net/careersection/2/jobapply.ftl?job=123', 'https://acme.taleo.net/careersection/2/jobapply.ftl?job=124', false],
     ['https://careers-acme.icims.com/jobs/1234/engineer/candidate', 'https://careers-acme.icims.com/jobs/1234/engineer/questions', true],
     ['https://x.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/job/123/apply', 'https://x.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/job/124/apply', false],
+    ['https://careers.oracle.com/en/sites/jobsearch/job/1234/apply/email', 'https://careers.oracle.com/en/sites/jobsearch/job/1234/apply/section/2', true],
+    ['https://careers.oracle.com/en/sites/jobsearch/job/1234/apply/section/1', 'https://careers.oracle.com/en/sites/jobsearch/job/5678/apply/section/1', false],
     ['https://acme.wd5.myworkdayjobs.com/en-US/External/job/Pune/Engineer_JR-10023/apply', 'https://acme.wd5.myworkdayjobs.com/en-US/External/job/Pune/Engineer_JR-10023/apply/applyManually', true],
     ['https://acme.wd5.myworkdayjobs.com/en-US/External/job/Pune/Engineer_JR-10023/apply', 'https://acme.wd5.myworkdayjobs.com/en-US/External/job/Pune/Analyst_JR-10024/apply', false],
     ['https://old.site/careers#/jobs/12/apply', 'https://old.site/careers#/jobs/13/apply', false],

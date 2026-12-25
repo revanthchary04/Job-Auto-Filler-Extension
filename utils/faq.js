@@ -32,6 +32,8 @@ var OriginFillFAQ = (() => {
     'hungarian|romanian|bulgarian|serbian|croatian|greek|turkish|russian|ukrainian|lithuanian|latvian|estonian|swedish|danish|norwegian|finnish|hebrew|arabic|persian|farsi|swahili|afrikaans|mandarin|cantonese|chinese|japanese|korean|' +
     'thai|vietnamese|indonesian|malay|tagalog|filipino)\\b', 'gi');
 
+  const INDIAN = /\b(?:hindi|telugu|tamil|kannada|malayalam|marathi|bengali|bangla|gujarati|punjabi|urdu|odia|oriya|assamese|konkani|sanskrit|sindhi|nepali|kashmiri|maithili|dogri|bodo|manipuri|santali|tulu|bhojpuri|rajasthani|marwari|haryanvi|khasi|mizo)\b/i;
+
   // ─── Groups (settings page sections) ───────────────────────────
 
   const GROUPS = Object.freeze([
@@ -79,6 +81,9 @@ var OriginFillFAQ = (() => {
    *   derive    computes an answer from the profile when the user left it blank
    *             (profile, answers, question, country)
    *   certain   the derived answer is just what the profile says, nothing to check
+   *   among     which items of the answer a question is about: (question, item)
+   *   whenPolar headings that are this question when there is only Yes and No to choose from
+   *   isName    the answer is a name; a box may take one part of it
    *   list      the answer is a list; "First / Second Preference" take one item
    *   multiline a long answer (Settings shows a text area)
    *   askable   false: if it can't be worked out, it isn't asked (too many wordings)
@@ -334,7 +339,10 @@ var OriginFillFAQ = (() => {
         /\bearliest\b.*\byou\s+(can|could|would\s+be\s+able\s+to|are\s+able\s+to)\s+(join|start|begin)\b/,
         /\b(earliest|available)\s+(joining|start(ing)?)\s+date\b/,
         /\bwhen\s+(can|could|would|will)\s+you\s+(be\s+(able|available|ready)\s+to\s+)?(start|join|begin)\b/,
-        /\bavailability\s+to\s+(start|join)\b/,
+        /\bavailab(ility|le)\s+to\s+(start|join)\b/,
+        /\b(days|time)\s+(required|needed|taken)\s+to\s+join\b/,
+        /\bhow\s+(many\s+days|long)\b.*\b(join|start)\b/,
+        /^joining\s+(time|period)\b/,
         /\bdate\s+available\b/,
         /\b(earliest|possible|available|desired|preferred)\s+(start(ing)?|joining)(\s+date)?\b/
       ],
@@ -353,11 +361,12 @@ var OriginFillFAQ = (() => {
       patterns: [
         /^(what\s+(is|are)\s+(your|the)\s+|how\s+many\s+|your\s+|number\s+of\s+)?((total|overall|relevant|full-?time)\s+)?(number\s+of\s+)?(years?|yrs)\s+(of\s+)?((total|overall|professional|relevant|work|working|industry|full-?time|it|paid)\s+)*experience(\s+(do\s+you\s+have|you\s+have|have\s+you|in\s+total|overall|in\s+years|\(?in\s+years\)?))*$/,
         /^(what\s+is\s+your\s+|your\s+)?(total|overall|relevant)\s+((work|working|professional|it|industry)\s+)*experience(\s+(in\s+)?(years?|yrs))?$/,
-        /^experience\s+in\s+(years?|yrs)$/
+        /^((total|overall|relevant|work|working|professional)\s+)*exp(erience)?\W+(in\s+)?(years?|yrs|months?)\W*$/
       ],
-      derive: (profile) => {
-        const years = OriginFillFieldMapper.totalExperienceYears(profile);
-        return years > 0 ? String(years) : '';
+      derive: (profile, answers, question) => {
+        const inMonths = /\bmonths?\b/i.test(question) && !/\b(years?|yrs)\b/i.test(question);
+        const total = inMonths ? OriginFillFieldMapper.totalExperienceMonths(profile) : OriginFillFieldMapper.totalExperienceYears(profile);
+        return total > 0 ? String(total) : '';
       }
     },
     {
@@ -366,10 +375,23 @@ var OriginFillFAQ = (() => {
       question: 'Current salary / CTC',
       type: 'text',
       placeholder: '12 LPA',
-      patterns: [/\b(current|present|existing)\s+((annual|total|gross|yearly)\s+)*(ctc|salary|compensation|package|pay|remuneration)\b/],
-      exclude: [/\b(fixed|variable|in-?hand|take-?home|bonus|structure|breakup|expect\w*)\b/],
+      patterns: [/\b(current|present|existing|last(\s+drawn)?)\s+((annual|total|gross|yearly)\s+)*(ctc|salary|compensation|package|pay|remuneration)\b/],
+      exclude: [/\b(fixed|variable|in[\s-]?hand|take[\s-]?home|bonus|structure|breakup|expect\w*)\b/],
       along: MONEY,
       nowhere: [OTHER_PAY_PERIOD]
+    },
+    {
+      id: 'inHandSalary',
+      group: 'experience',
+      question: 'Current in-hand salary per month',
+      type: 'text',
+      placeholder: '35,000',
+      patterns: [
+        /\b(in[\s-]?hand|take[\s-]?home|net)\s+((current|present|monthly)\s+)*(salary|pay|income|amount)\b/,
+        /\bmonthly\s+(in[\s-]?hand|take[\s-]?home|net)\b/,
+        /\b(salary|pay)\s+(per\s+month\s+)?\(?(in[\s-]?hand|take[\s-]?home)\b/
+      ],
+      exclude: [/\b(expect\w*|desired|annual(ly)?|yearly|per\s+annum|lpa)\b/]
     },
     {
       id: 'expectedSalary',
@@ -440,10 +462,12 @@ var OriginFillFAQ = (() => {
       separate: true,
       placeholder: 'English, Hindi, Telugu',
       // Not a bare "Language": that is usually the site's own language menu
-      patterns: [/\blanguages?\s+((do|can)\s+you\s+)?(speak|known|spoken|you\s+(can\s+)?(know|speak))\b/, /\blanguages?\s+are\s+you\s+fluent\s+in\b/, /\b(spoken|known)\s+languages?\b/, /^((foreign|spoken|other)\s+)?languages?\s+skills?$/, /^languages$/],
+      patterns: [/\blanguages?\s+((do|can)\s+you\s+((understand|read|write)(\s*(,|and|&|\/|or)\s*|\s+))*)?(speak|known|spoken|you\s+(can\s+)?((understand|read|write)(\s*(,|and|&|\/|or)\s*|\s+))*(know|speak))\b/, /\blanguages?\s+are\s+you\s+fluent\s+in\b/, /\b(spoken|known)\s+languages?\b/, /^((foreign|spoken|other)\s+)?languages?\s+skills?$/, /^languages$/],
       exclude: [/\b(programming|coding|scripting|computer|level|how\s+(well|many))\b/],
       // Settings → Skills & Extras → Languages Spoken
       derive: (profile) => ((profile && profile.languages) || []).join(', '),
+      // "Which Indian languages do you speak?" doesn't ask about English
+      among: (question, item) => (/\b(indian|regional|vernacular)\b/i.test(question) ? INDIAN.test(item) : !/\bforeign\b/i.test(question) || !INDIAN.test(item)),
       certain: true
     },
     {
@@ -480,7 +504,7 @@ var OriginFillFAQ = (() => {
       // about must be yours exactly: React is not React Native
       derive: (profile, answers, question) => {
         const key = (s) => String(s).toLowerCase().replace(/[^a-z0-9+#]/g, '');
-        const skills = new Set(((profile && profile.skills) || []).map(key).filter(Boolean));
+        const skills = new Set((OriginFillFieldMapper.resolveFieldValue(profile, 'skills') || []).map(key).filter(Boolean));
         const asked = String(question || '').split(/\b(?:with|in|using|on|of)\b/i).slice(1).join(' ')
           .replace(/[?.!]+\s*$/, '').replace(/\b(such as|like|including|frameworks?|tools?|languages?|the|technolog(y|ies))\b/gi, ' ');
         if (!asked.trim() || skills.size === 0) return '';
@@ -489,6 +513,57 @@ var OriginFillFAQ = (() => {
         if (items.length === 0) return '';
         return (all ? items.every(i => skills.has(i)) : items.some(i => skills.has(i))) ? 'Yes' : '';
       }
+    },
+    {
+      id: 'hasExperience',
+      group: 'experience',
+      question: 'Do you have work experience?',
+      askable: false,
+      certain: true,
+      // "Work experience details: Yes / No"
+      whenPolar: [/^((prior|previous|past|relevant|professional|full[\s-]?time)\s+)*(work(ing)?\s+|job\s+|employment\s+|professional\s+|industry\s+)?experience(\s+details?)?$/],
+      patterns: [
+        /^(do\s+)?(you\s+)?have\s+(you\s+)?(got\s+)?(any\s+)?((prior|previous|past|relevant|professional|full[\s-]?time)\s+)*(work(ing)?|job|professional|industry|corporate)\s+experience$/,
+        /^are\s+you\s+(an?\s+)?(fresher|experienced)(\s*(\/|or)\s*(an?\s+)?(fresher|experienced))?(\s+(candidate|professional))?$/
+      ],
+      choices: {
+        Yes: [...YES, 'Experienced', 'Experienced Professional', 'Experienced candidate'],
+        No: [...NO, 'Fresher', 'Freshers', 'Fresh Graduate', 'No Experience', 'No work experience', 'Entry level']
+      },
+      derive: (profile, answers, question) => {
+        const isExperienced = OriginFillFieldMapper.getWorkEntries(profile).length > 0;
+        return isExperienced !== (/\bfresher\b/i.test(question) && !/\bexperienced\b/i.test(question)) ? 'Yes' : 'No';
+      }
+    },
+    {
+      id: 'companyCount',
+      group: 'experience',
+      question: 'How many companies have you worked for?',
+      type: 'text',
+      placeholder: '2',
+      askable: false,
+      patterns: [
+        /\b(how\s+many|total\s+(number|no\.?)\s+of|(number|no\.?)\s+of|total)\s+((different|previous|past)\s+)?(compan(y|ies)|employers?|organi[sz]ations?|firms?)\b.*\b(worked|work(ing)?\s+(for|with|at|in)|employed|so\s+far|till\s+date|until\s+now)\b/,
+        /^((total\s+)?(number|no\.?)\s+of|how\s+many)\s+((previous|past|different)\s+)?(compan(y|ies)|employers?|organi[sz]ations?|jobs?|positions?|(work\s+)?experiences?)(\s+(have\s+you\s+(had|held)|(do|would)\s+you\s+(want|like)\s+to\s+(add|enter|list)))?$/
+      ],
+      // "in the last 5 years": the profile doesn't say which ones a question like that counts
+      exclude: [/\b(last|past|within)\s+(\w+\s+)?(years?|months?)\b/, /\b(appl(y|ied)|interview\w*|offers?|employees|people|manage\w*|clients?|customers?)\b/],
+      derive: (profile, answers, question) => {
+        const jobs = OriginFillFieldMapper.getWorkEntries(profile);
+        const companies = new Set(jobs.map(job => OriginFillFuzzyMatch.normalize(job.company || '')).filter(Boolean));
+        return String((/\b(jobs?|positions?|experiences?)\b/i.test(question) ? jobs.length : companies.size) || '');
+      }
+    },
+    {
+      id: 'degreeCount',
+      group: 'experience',
+      question: 'How many degrees do you have?',
+      hidden: true,
+      type: 'text',
+      placeholder: '1',
+      askable: false,
+      patterns: [/^((total\s+)?(number|no\.?)\s+of|how\s+many)\s+(degrees?|(educational\s+)?qualifications?)(\s+(do\s+you\s+(have|hold)|(do|would)\s+you\s+(want|like)\s+to\s+(add|enter|list)))?$/],
+      derive: (profile) => String(OriginFillFieldMapper.getEducationEntries(profile).length || '')
     },
     {
       id: 'currentlyEmployed',
@@ -624,6 +699,7 @@ var OriginFillFAQ = (() => {
       group: 'background',
       question: 'Are you willing to take a drug test?',
       patterns: [/\b(willing|agree|consent|able|comfortable|undergo|submit|take|complete|pass|will|would)\b.*\b(drug|substance|alcohol)\s+(test|testing|tests|screen\w*)\b/],
+      exclude: [/\bbackground\b/, /\bholds?\s+the\s+right\b/], // A declaration about more than this
       choices: yesNo()
     },
     {
@@ -640,10 +716,37 @@ var OriginFillFAQ = (() => {
       id: 'parentName',
       group: 'background',
       relatives: true,
+      isName: true,
       question: 'Father\'s / guardian\'s name',
       type: 'text',
       placeholder: 'Ramesh Verma',
-      patterns: [/\b(father'?s?|guardian'?s?|parent'?s?)\s*(\/\s*(guardian|father|parent)'?s?\s*)?(full\s+)?name\b/, /\bname\s+of\s+(your\s+)?(father|guardian|parent)\b/]
+      patterns: [/\b(father'?s?|guardian'?s?|parent'?s?)\s*(\/\s*(guardian|father|parent|husband)'?s?\s*)?((full|first|middle|last|given|family)\s+|sur)?name\b/, /\bname\s+of\s+(your\s+)?(father|guardian|parent)\b/]
+    },
+    {
+      id: 'motherName',
+      group: 'background',
+      relatives: true,
+      isName: true,
+      question: 'Mother\'s name',
+      type: 'text',
+      placeholder: 'Sunita Verma',
+      patterns: [/\bmother'?s?\s+((full|first|middle|last|given|family)\s+|sur)?name\b/, /\bname\s+of\s+(your\s+)?mother\b/],
+      exclude: [/\bmaiden\b/]
+    },
+    {
+      id: 'foreignLanguageCourse',
+      group: 'background',
+      hidden: true,
+      question: 'Do you have a diploma or certificate in a foreign language?',
+      patterns: [/\b(diploma|certificat\w*|degree|course|qualification)\b.*\bforeign\s+languages?\b/, /\bforeign\s+languages?\s+(course|certificat\w*|diploma|degree|qualification)\b/],
+      choices: yesNo()
+    },
+    {
+      id: 'pfAccount',
+      group: 'background',
+      question: 'Do you have a UAN / provident fund (EPF) account?',
+      patterns: [/\b(do\s+)?(you\s+)?have\s+(an?\s+|any\s+|your\s+)?(active\s+)?(uan|epf|pf|provident\s+fund)\b/],
+      choices: yesNo()
     },
     {
       id: 'backgroundCheck',
@@ -909,7 +1012,8 @@ var OriginFillFAQ = (() => {
    * @returns {Object|null}
    */
   function match(questionText, contextText, options) {
-    const found = matchAsWritten(questionText, contextText, options);
+    const heading = options && options.polar ? OriginFillQuestions.tidy(questionText) : '';
+    const found = (heading && CATALOG.find(entry => entry.whenPolar && entry.whenPolar.some(p => p.test(heading)))) || matchAsWritten(questionText, contextText, options);
     const which = !found && OriginFillQuestions.whichOne(questionText); // "CTC (Expected)"
     return which ? matchAsWritten(which.text, contextText, options) : found;
   }
@@ -1025,8 +1129,8 @@ var OriginFillFAQ = (() => {
    *   null when the question isn't a common one; answer '' when the user hasn't answered it yet.
    *   `id` is where the answer is kept, `review` why it deserves a look
    */
-  function find(profile, questionText, contextText, { control } = {}) {
-    const entry = match(questionText, contextText, { control });
+  function find(profile, questionText, contextText, { control, polar, parts } = {}) {
+    const entry = match(questionText, contextText, { control, polar });
     if (!entry) return null;
 
     const answers = (profile && profile.faq) || {};
@@ -1043,6 +1147,7 @@ var OriginFillFAQ = (() => {
       answer = String(entry.derive(profile, answers, questionText, where.code) || '').trim();
       derived = !!answer;
     }
+    if (answer && entry.among) answer = answer.split(/\s*[,;]\s*(?![^()]*\))/).filter(item => item && entry.among(questionText, item)).join(', ');
     // Some questions come in too many wordings to ask about; they're answered only when worked out
     if (!answer && entry.askable === false) return null;
 
@@ -1054,9 +1159,31 @@ var OriginFillFAQ = (() => {
       if (!part) derived = false;
     }
 
+    if (answer && entry.isName) {
+      const part = partOfName(answer, questionText, parts);
+      short = !part;
+      answer = part;
+    }
+
     const amount = entry.amount && entry.amount.test(questionText) ? 'It names an amount — please check' : '';
     const review = answer ? (where.review || (entry.place ? placeNote(profile, questionText) : '') || amount) : '';
     return { entry, id, question, answer, candidates: answer ? candidatesFor(entry, answer) : [], derived, short, review };
+  }
+
+  /**
+   * The part of a name a box takes ("Father's name – Last Name"), or all of it.
+   * @param {string} name
+   * @param {string} question
+   * @param {string[]} [boxes] - The boxes there are: without one for the middle name, the first takes it
+   * @returns {string} '' when the name has no such part
+   */
+  function partOfName(name, question, boxes) {
+    const words = name.split(/\s+/);
+    const which = (question.match(/\b(first|given|middle|last|family|sur)\s*-?name\b(?!.*\b(?:first|given|middle|last|family|sur)\s*-?name\b)/i) || [''])[1];
+    if (!which || /\bfirst\b.*\blast\b/i.test(question)) return name;
+    if (/middle/i.test(which)) return words.slice(1, -1).join(' ');
+    if (!/first|given/i.test(which)) return words.length > 1 ? words[words.length - 1] : '';
+    return words.length > 2 && (boxes || []).length > 0 && !boxes.includes('middleName') ? words.slice(0, -1).join(' ') : words[0];
   }
 
   // ─── Settings ──────────────────────────────────────────────────

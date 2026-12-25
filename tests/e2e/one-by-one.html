@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apply – Backend Engineer | Acme</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 760px; margin: 24px auto; }
+  label { display: block; }
+  .row { margin: 8px 0; }
+  .head { display: flex; gap: 12px; align-items: center; }
+  .plus { border-radius: 50%; width: 28px; height: 28px; }
+  .popup { position: fixed; inset: 40px 22%; background: #fff; border: 1px solid #888; padding: 16px; overflow: auto; }
+  .error { color: #b00020; }
+  .chip { display: inline-block; border: 1px solid #888; border-radius: 12px; padding: 2px 8px; margin: 2px; }
+  .calendar { position: absolute; background: #fff; border: 1px solid #888; padding: 8px; z-index: 5; }
+  .calendar button { min-width: 44px; }
+  .hints { border: 1px solid #888; list-style: none; margin: 0; padding: 0; max-width: 300px; }
+  .hints li { padding: 4px 8px; cursor: pointer; }
+</style>
+</head>
+<body>
+<!--
+  A made-up application that takes jobs, schools and skills one at a time.
+
+  ?kind=    blocks   "Add another …" puts one more block of boxes on the page
+            form     "Add …" opens a small form with Cancel and Save; what is kept stands there as text
+            popup    the same in a pop-up, and what is kept goes into a table
+            table    the boxes stay, and "Add" moves what is typed into the table below
+            plus     only a round "+" beside the heading
+            ask      each entry ends with "Do you have another … to add?" Yes / No
+            folded   a new block folds up those before it; a folded one shows its name
+            tabs     a tab for each entry, "1", "2", …; only one is on show
+            page     "Add …" leaves the page for one with the boxes and "Save", which leads back
+            number   "How many …?" decides how many blocks there are
+  ?skills=  enter | comma | add | suggest | blocks
+  &max=2    no room for more than two     &strict=1  "Save" insists on something the profile lacks
+  &kept=…   what the list holds already   &open=1    a form is open already, with one box typed in
+  &gone=1   what is folded up or behind a tab is taken out of the page
+-->
+<main>
+  <h1>Backend Engineer</h1>
+  <form id="apply">
+    <h2>About you</h2>
+    <div class="row"><label for="fn">First name *</label><input id="fn" required></div>
+    <div class="row"><label for="ln">Last name *</label><input id="ln" required></div>
+    <div class="row"><label for="em">Email *</label><input id="em" type="email" required></div>
+    <section id="work"></section>
+    <section id="education"></section>
+    <section id="skills"></section>
+    <button type="submit" id="send">Submit application</button>
+  </form>
+</main>
+<script>
+const asked = new URLSearchParams(location.search);
+const kind = asked.get('kind') || 'blocks';
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const PARTS = {
+  work: { heading: 'Work experience', one: 'experience', boxes: [['company', 'Company name'], ['title', 'Job title'], ['from', 'Start date', 'date'], ['to', 'End date', 'date'], ['current', 'I currently work here', 'tick']] },
+  education: { heading: 'Education', one: 'education', boxes: [['school', 'College / University'], ['degree', 'Degree'], ['major', 'Field of study'], ['from', 'Start date', 'date'], ['to', 'End date', 'date']] }
+};
+const kept = { work: JSON.parse(asked.get('kept') || '[]'), education: [] };
+const skills = [];
+const presses = { work: 0, education: 0 };
+let isSent = false;
+document.getElementById('apply').addEventListener('submit', (e) => { e.preventDefault(); isSent = true; });
+
+const make = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+const later = (what, ms = 120) => setTimeout(what, ms);
+let serial = 0;
+
+// ─── Dates, each kind of form in its own way ───
+const DATES = { blocks: 'month', form: 'lists', popup: 'calendar', table: 'text', plus: 'month', ask: 'text', folded: 'month', tabs: 'text', page: 'month', number: 'month' };
+function dateBox(name, label) {
+  const id = `f${++serial}`;
+  const how = DATES[kind];
+  if (how === 'month') return make(`<div class="row"><label for="${id}">${label}</label><input id="${id}" type="month" data-name="${name}"></div>`);
+  if (how === 'text') return make(`<div class="row"><label for="${id}">${label}</label><input id="${id}" placeholder="MM/YYYY" data-name="${name}"></div>`);
+  if (how === 'lists') {
+    const years = Array.from({ length: 30 }, (_, i) => `<option>${2028 - i}</option>`).join('');
+    return make(`<div class="row"><label>${label}</label><select data-month="${name}"><option value="">Month</option>${MONTHS.map(m => `<option>${m}</option>`).join('')}</select>
+      <select data-year="${name}"><option value="">Year</option>${years}</select></div>`);
+  }
+  // A read-only box; its calendar shows the months of a year
+  const row = make(`<div class="row"><label for="${id}">${label}</label><input id="${id}" class="month-picker" readonly placeholder="Select month" data-name="${name}" data-value=""></div>`);
+  const input = row.querySelector('input');
+  input.addEventListener('click', () => {
+    if (row.querySelector('.calendar')) return;
+    let year = 2026;
+    const panel = make('<div class="calendar"><div><button type="button" aria-label="Previous year">‹</button> <span class="year"></span> <button type="button" aria-label="Next year">›</button></div><div class="months"></div></div>');
+    const draw = () => {
+      panel.querySelector('.year').textContent = year;
+      panel.querySelector('.months').replaceChildren(...MONTHS.map((month, i) => {
+        const button = make(`<button type="button">${month.slice(0, 3)}</button>`);
+        button.addEventListener('click', () => { input.value = `${month.slice(0, 3)} ${year}`; input.dataset.value = `${year}-${String(i + 1).padStart(2, '0')}`; panel.remove(); });
+        return button;
+      }));
+    };
+    const [back, on] = panel.querySelectorAll('button');
+    back.addEventListener('click', () => { year--; draw(); });
+    on.addEventListener('click', () => { year++; draw(); });
+    draw();
+    row.append(panel);
+  });
+  return row;
+}
+
+function boxesFor(section, values = {}) {
+  const box = document.createElement('div');
+  box.className = 'boxes';
+  PARTS[section].boxes.forEach(([name, label, type]) => {
+    const id = `f${++serial}`;
+    box.append(type === 'date' ? dateBox(name, label)
+      : type === 'tick' ? make(`<div class="row"><label><input type="checkbox" data-name="${name}"> ${label}</label></div>`)
+        : make(`<div class="row"><label for="${id}">${label} *</label><input id="${id}" data-name="${name}"></div>`));
+  });
+  if (asked.get('strict') && section === 'work') box.append(make(`<div class="row"><label for="why">Reason for leaving *</label><input id="why" data-name="why"></div>`));
+  Object.entries(values).forEach(([name, value]) => { const input = box.querySelector(`[data-name="${name}"]`); if (input) input.value = value; });
+  return box;
+}
+
+/** What the boxes of an entry hold; dates as YYYY-MM. */
+function read(box) {
+  const entry = {};
+  box.querySelectorAll('[data-name], [data-month]').forEach(input => {
+    if (input.dataset.month) {
+      const year = box.querySelector(`[data-year="${input.dataset.month}"]`).value;
+      entry[input.dataset.month] = input.value && year ? `${year}-${String(MONTHS.indexOf(input.value) + 1).padStart(2, '0')}` : `${year}${input.value}`;
+      return;
+    }
+    const text = input.type === 'checkbox' ? input.checked : input.dataset.value !== undefined ? input.dataset.value : input.value.trim();
+    entry[input.dataset.name] = /^\d\d\/\d{4}$/.test(text) ? text.replace(/^(\d\d)\/(\d{4})$/, '$2-$1') : text;
+  });
+  return entry;
+}
+const nameOf = (entry) => entry.title || entry.degree;
+const placeOf = (entry) => entry.company || entry.school;
+const spell = (when) => (when ? `${when.slice(5)}/${when.slice(0, 4)}` : 'Present');
+const missing = (box) => [...box.querySelectorAll('input[data-name]')].filter(i => /\*/.test((box.querySelector(`label[for="${i.id}"]`) || {}).textContent) && !i.value.trim());
+
+// ─── The parts that take jobs and schools ───
+function build(section) {
+  const part = PARTS[section];
+  const root = document.getElementById(section);
+  const limit = Number(asked.get('max')) || Infinity;
+  const list = make('<div class="entries"></div>');
+
+  if (kind === 'blocks' || kind === 'plus') {
+    const add = kind === 'plus' ? make('<button type="button" class="plus">+</button>') : make(`<button type="button">Add another ${part.one}</button>`);
+    if (kind === 'plus') {
+      const head = make(`<div class="head"><h2>${part.heading}</h2></div>`);
+      head.append(add);
+      root.append(head, list);
+    } else root.append(make(`<h2>${part.heading}</h2>`), list, add);
+    const append = () => {
+      const block = make('<div class="entry"></div>');
+      const remove = make('<button type="button">Remove</button>');
+      remove.addEventListener('click', () => { block.remove(); add.disabled = false; });
+      block.append(boxesFor(section), remove);
+      list.append(block);
+      add.disabled = list.childElementCount >= limit;
+    };
+    add.addEventListener('click', () => { presses[section]++; later(append); });
+    if (kind === 'blocks' && section === 'education') append(); // One is there to begin with
+    return () => [...list.children].map(read);
+  }
+
+  if (kind === 'folded' || kind === 'tabs') {
+    const bar = make('<div class="head" role="tablist"></div>');
+    const add = make(`<button type="button">+ Add ${part.one}</button>`);
+    root.append(make(`<h2>${part.heading}</h2>`), ...(kind === 'tabs' ? [bar] : []), list, add);
+    const unfold = (block) => [...list.children].forEach(other => {
+      const isOpen = other === block;
+      other.inside.hidden = !isOpen;
+      if (isOpen) other.append(other.inside);
+      else if (asked.get('gone')) other.inside.remove();
+      const entry = read(other.inside);
+      if (kind === 'tabs') { other.hidden = !isOpen; other.tab.setAttribute('aria-selected', String(isOpen)); return; }
+      other.firstElementChild.setAttribute('aria-expanded', String(isOpen));
+      other.firstElementChild.textContent = isOpen || !nameOf(entry) ? `New ${part.one}` : `${nameOf(entry)} – ${placeOf(entry)}`;
+    });
+    add.addEventListener('click', () => {
+      presses[section]++;
+      later(() => {
+        const block = make(`<div class="entry">${kind === 'folded' ? '<button type="button" aria-expanded="true"></button>' : ''}<div></div></div>`);
+        const remove = make('<button type="button">Remove</button>');
+        remove.addEventListener('click', () => { if (block.tab) block.tab.remove(); block.remove(); if (list.lastElementChild) unfold(list.lastElementChild); });
+        block.inside = block.lastElementChild;
+        block.inside.append(boxesFor(section), remove);
+        if (kind === 'folded') block.firstElementChild.addEventListener('click', () => unfold(block));
+        else {
+          block.tab = make(`<button type="button" role="tab">${list.childElementCount + 1}</button>`);
+          block.tab.addEventListener('click', () => unfold(block));
+          bar.append(block.tab);
+        }
+        list.append(block);
+        unfold(block);
+      });
+    });
+    return () => [...list.children].map(block => read(block.inside));
+  }
+
+  if (kind === 'page') {
+    const add = make(`<button type="button">Add ${part.one}</button>`);
+    root.append(make(`<h2>${part.heading}</h2>`), list, add);
+    const whole = document.getElementById('apply');
+    add.addEventListener('click', () => {
+      presses[section]++;
+      later(() => {
+        const boxes = boxesFor(section);
+        const other = make(`<div class="editor"><h2>Add ${part.one}</h2></div>`);
+        const [cancel, save] = [make('<button type="button">Cancel</button>'), make('<button type="button">Save</button>')];
+        const back = () => { other.remove(); whole.hidden = false; };
+        cancel.addEventListener('click', back);
+        save.addEventListener('click', () => later(() => {
+          const entry = read(boxes);
+          kept[section].push(entry);
+          list.append(make(`<div class="tile"><strong>${nameOf(entry)}</strong> <span>${placeOf(entry)}</span> <a href="#" role="button">Edit</a></div>`));
+          back();
+        }, 200));
+        other.append(boxes, cancel, save);
+        whole.hidden = true;
+        whole.before(other);
+      });
+    });
+    return () => kept[section];
+  }
+
+  if (kind === 'number') {
+    const id = `f${++serial}`;
+    const ask = make(`<div class="row"><label for="${id}">${section === 'work' ? 'How many companies have you worked for?' : 'How many degrees do you have?'}</label><select id="${id}"><option value="">Select</option>${[0, 1, 2, 3, 4, 5].map(n => `<option>${n}</option>`).join('')}</select></div>`);
+    root.append(make(`<h2>${part.heading}</h2>`), ask, list);
+    ask.querySelector('select').addEventListener('change', (e) => later(() => {
+      const wanted = Number(e.target.value);
+      while (list.childElementCount > wanted) list.lastElementChild.remove();
+      while (list.childElementCount < wanted) list.append(boxesFor(section));
+    }));
+    return () => [...list.children].map(read);
+  }
+
+  if (kind === 'ask') {
+    root.append(make(`<h2>${part.heading}</h2>`), list);
+    const append = () => {
+      const block = boxesFor(section);
+      const id = `f${++serial}`;
+      const more = make(`<div class="row"><label for="${id}">Do you have another ${section === 'work' ? 'job' : 'degree'} to add?</label><select id="${id}"><option value="">Select</option><option>Yes</option><option>No</option></select></div>`);
+      more.querySelector('select').addEventListener('change', (e) => {
+        while (list.lastElementChild !== block) list.lastElementChild.remove();
+        if (e.target.value === 'Yes') later(append);
+      });
+      if (list.childElementCount + 1 < 5) block.append(more);
+      list.append(block);
+    };
+    append();
+    return () => [...list.children].map(read);
+  }
+
+  if (kind === 'table') {
+    const boxes = boxesFor(section);
+    const add = make('<button type="button">Add</button>');
+    const table = make(`<table><thead><tr><th>${section === 'work' ? 'Job' : 'Degree'}</th><th>${section === 'work' ? 'Company' : 'College'}</th><th>Period</th></tr></thead><tbody></tbody></table>`);
+    const none = make('<p>No records added yet</p>');
+    const say = make('<p class="error" role="alert"></p>');
+    root.append(make(`<h2>${part.heading}</h2>`), boxes, add, say, table, none);
+    add.addEventListener('click', () => {
+      presses[section]++;
+      say.textContent = missing(boxes).length ? 'Please fill in the required fields' : '';
+      if (say.textContent) return;
+      later(() => {
+        const entry = read(boxes);
+        kept[section].push(entry);
+        table.tBodies[0].append(make(`<table><tr><td>${nameOf(entry)}</td><td>${placeOf(entry)}</td><td>${spell(entry.from)} – ${spell(entry.to)}</td></tr></table>`).querySelector('tr'));
+        none.remove();
+        boxes.querySelectorAll('input').forEach(input => { input.value = ''; input.checked = false; });
+      });
+    });
+    return () => kept[section];
+  }
+
+  // A form of its own, on the page or in a pop-up
+  const add = make(`<button type="button">Add ${part.one}</button>`);
+  const rows = kind === 'popup' ? make('<table><tbody></tbody></table>') : list;
+  root.append(make(`<h2>${part.heading}</h2>`), rows, add);
+  const show = (entry) => {
+    if (kind === 'popup') rows.tBodies[0].append(make(`<table><tr><td>${nameOf(entry)}</td><td>${placeOf(entry)}</td><td>${spell(entry.from)} – ${spell(entry.to)}</td></tr></table>`).querySelector('tr'));
+    else rows.append(make(`<div class="tile"><h4>${nameOf(entry)}</h4><p>${placeOf(entry)}</p><p>${spell(entry.from)} – ${spell(entry.to)}</p><button type="button" aria-label="Edit ${nameOf(entry)}">Edit</button> <button type="button" aria-label="Delete ${nameOf(entry)}">Delete</button></div>`));
+  };
+  kept[section].forEach(show);
+  const openForm = (values) => {
+    const form = kind === 'popup' ? make('<div class="popup" role="dialog" aria-modal="true"></div>') : make('<div class="editor"></div>');
+    const boxes = boxesFor(section, values);
+    const say = make('<p class="error" role="alert"></p>');
+    const [cancel, save] = [make('<button type="button">Cancel</button>'), make('<button type="button">Save</button>')];
+    const close = () => { form.remove(); add.hidden = false; };
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', () => {
+      const [first] = missing(boxes);
+      say.textContent = first ? `${boxes.querySelector(`label[for="${first.id}"]`).textContent.replace(/\W+$/, '')} is required` : '';
+      if (first) return;
+      later(() => { const entry = read(boxes); kept[section].push(entry); show(entry); close(); }, 250);
+    });
+    form.append(boxes, say, cancel, save);
+    if (kind === 'popup') document.body.append(form);
+    else { add.hidden = true; root.append(form); }
+  };
+  add.addEventListener('click', () => { presses[section]++; later(openForm); });
+  if (asked.get('open') && section === 'work') openForm({ company: 'Numpy Labs' });
+  return () => kept[section];
+}
+
+// ─── Skills ───
+const KNOWN = ['CSS', 'CSS Frameworks', 'CSS ML', 'Python', 'Python (Beginner)', 'PyTorch', 'React', 'React Native', 'SQL', 'SQL Server', 'NoSQL'];
+function buildSkills(how) {
+  const root = document.getElementById('skills');
+  root.append(make('<h2>Skills</h2>'));
+  if (how === 'blocks') {
+    const list = make('<div class="entries"></div>');
+    const add = make('<button type="button">Add skill</button>');
+    const append = () => list.append(make(`<div class="entry"><div class="row"><label for="f${++serial}">Skill</label><input id="f${serial}" class="skill"></div>
+      <div class="row"><label for="f${++serial}">Level</label><select id="f${serial}"><option value="">Select</option><option>Beginner</option><option>Expert</option></select></div></div>`));
+    add.addEventListener('click', () => later(append));
+    root.append(list, add);
+    return () => [...list.querySelectorAll('.skill')].map(input => input.value);
+  }
+  const box = make('<div class="tag-box"><label for="sk">Skills</label><span class="chips"></span><input id="sk" autocomplete="off"></div>');
+  const input = box.querySelector('input');
+  input.placeholder = { enter: 'Type a skill and press Enter', comma: 'Separate with commas', add: 'e.g. Excel', suggest: 'Start typing' }[how];
+  root.append(box);
+  const keep = (text) => {
+    if (!text || skills.includes(text)) return;
+    skills.push(text);
+    const chip = make(`<span class="chip">${text} <button type="button" aria-label="Remove ${text}">×</button></span>`);
+    chip.querySelector('button').addEventListener('click', () => { skills.splice(skills.indexOf(text), 1); chip.remove(); });
+    box.querySelector('.chips').append(chip);
+    input.value = '';
+  };
+  if (how === 'enter') input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); keep(input.value.trim()); } });
+  if (how === 'comma') input.addEventListener('keydown', (e) => { if (e.key === ',') { e.preventDefault(); keep(input.value.trim()); } });
+  if (how === 'add') {
+    const add = make('<button type="button">Add</button>');
+    add.addEventListener('click', () => keep(input.value.trim()));
+    box.append(add);
+  }
+  if (how === 'suggest') { // Only what is picked from the list counts
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-controls', 'hints');
+    let round = 0;
+    input.addEventListener('input', () => {
+      const mine = ++round;
+      later(() => {
+        if (mine !== round) return;
+        document.getElementById('hints')?.remove();
+        const found = KNOWN.filter(name => input.value.trim() && name.toLowerCase().includes(input.value.trim().toLowerCase()));
+        if (!found.length) return;
+        const list = make(`<ul class="hints" id="hints" role="listbox">${found.reverse().map(name => `<li role="option">${name}</li>`).join('')}</ul>`);
+        list.addEventListener('mousedown', (e) => { e.preventDefault(); keep(e.target.textContent); list.remove(); });
+        box.append(list);
+      }, 250);
+    });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+  }
+  return () => skills;
+}
+
+const read1 = build('work');
+const read2 = build('education');
+const read3 = asked.get('skills') ? buildSkills(asked.get('skills')) : () => skills;
+Object.defineProperty(window, '__mockState', { get: () => ({ work: read1(), education: read2(), skills: read3(), presses: { ...presses }, open: document.querySelectorAll('.editor, .popup').length, isSent }) });
+</script>
+</body>
+</html>

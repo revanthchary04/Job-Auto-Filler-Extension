@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apply – Test Engineer | Acme</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 720px; margin: 24px auto; }
+  .row { position: relative; margin: 8px 0; }
+  label { display: block; }
+  .drop { position: absolute; z-index: 5; background: #fff; border: 1px solid #888; padding: 8px; }
+  .drop td, .drop a, .drop span, .drop button { cursor: pointer; }
+  .week { display: flex; }
+  .week > * { width: 40px; text-align: center; }
+  .off { color: #bbb; }
+</style>
+</head>
+<body>
+<!-- Date boxes that can't be typed in, each with a calendar of another make; all of it written for this test -->
+<form id="apply">
+  <h1>Test Engineer</h1>
+  <div class="row"><label for="fn">First name</label><input id="fn"></div>
+  <div class="row"><label for="ln">Last name</label><input id="ln"></div>
+  <div class="row"><label for="em">Email</label><input id="em" type="email"></div>
+  <div class="row"><label for="ref">Application date</label><input id="ref" readonly value="24/12/2026"></div>
+  <div class="row"><label for="dob">Date of birth *</label><input id="dob" readonly></div>
+  <h2>Work experience</h2>
+  <fieldset><legend>Job 1</legend>
+    <div class="row"><label for="c1">Company name</label><input id="c1"></div>
+    <div class="row"><label for="t1">Job title</label><input id="t1"></div>
+    <div class="row"><label for="from1">Start date</label><input id="from1" readonly></div>
+    <div class="row"><label for="to1">End date</label><input id="to1" readonly></div>
+  </fieldset>
+  <fieldset><legend>Job 2</legend>
+    <div class="row"><label for="c2">Company name</label><input id="c2"></div>
+    <div class="row"><label for="t2">Job title</label><input id="t2"></div>
+    <div class="row"><label for="from2">Start date</label><input id="from2" readonly></div>
+    <div class="row"><label for="to2">End date</label><input id="to2" readonly></div>
+  </fieldset>
+  <h2>Education</h2>
+  <div class="row"><label for="school">College / University</label><input id="school"></div>
+  <div class="row"><label for="degree">Degree</label><input id="degree"></div>
+  <div class="row"><label for="from3">Start date</label><input id="from3" readonly><button type="button" class="calendar-icon" aria-label="Open calendar">▦</button></div>
+  <div class="row"><label for="passed">Passing year</label><input id="passed" readonly></div>
+  <button type="submit">Submit</button>
+</form>
+<script>
+const LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const two = (n) => String(n).padStart(2, '0');
+const state = window.__mockState = { shown: {}, isSent: false, opened: {} };
+document.getElementById('apply').addEventListener('submit', (e) => { e.preventDefault(); state.isSent = true; });
+const make = (tag, text = '', props = {}) => { const el = document.createElement(tag); el.textContent = text; Object.entries(props).forEach(([k, v]) => { if (k === 'onclick') el.addEventListener('click', v); else el.setAttribute(k, v); }); return el; };
+
+/**
+ * A calendar under a box.
+ * @param {string} id
+ * @param {{ head: 'lists'|'arrows'|'both'|'title'|'year box', view?: 'days'|'months'|'years', cell?: string, write: Function,
+ *   opensBy?: string, waits?: boolean, earliest?: Date }} make - `head`: how one gets to another month;
+ *   `waits`: a day only counts once "OK" is pressed
+ */
+function calendar(id, { head, view: first = 'days', cell = 'button', write, opensBy = 'click', waits = false, earliest = null }) {
+  const box = document.getElementById(id);
+  let drop = null;
+  let [year, month] = [2026, 11];
+  let view = first;
+  let picked = null;
+  const close = () => { if (drop) drop.remove(); drop = null; view = first; };
+  const take = (date) => { box.value = write(date); box.dispatchEvent(new Event('change', { bubbles: true })); state.shown[id] = [date.getFullYear(), two(date.getMonth() + 1), two(date.getDate())].join('-'); close(); };
+  const move = (by) => { const to = new Date(year, month + by, 1); year = to.getFullYear(); month = to.getMonth(); draw(); };
+  const row = (cells, className = 'week') => { const el = make('div', '', { class: className }); el.append(...cells); return el; };
+  const rows = (cells, each) => Array.from({ length: Math.ceil(cells.length / each) }, (_, i) => row(cells.slice(i * each, (i + 1) * each)));
+
+  const header = () => {
+    if (head === 'lists') {
+      const months = make('select', '', { 'aria-label': 'Month' });
+      months.append(...LONG.map((name, i) => make('option', name.slice(0, 3), { value: i })));
+      months.value = month;
+      months.addEventListener('change', () => { month = Number(months.value); draw(); });
+      const years = make('select', '', { 'aria-label': 'Year' });
+      years.append(...Array.from({ length: 80 }, (_, i) => make('option', String(1950 + i), { value: 1950 + i })));
+      years.value = year;
+      years.addEventListener('change', () => { year = Number(years.value); draw(); });
+      return [months, years];
+    }
+    if (head === 'year box') {
+      const input = make('input', '', { type: 'number', 'aria-label': 'Year' });
+      input.value = year;
+      input.addEventListener('change', () => { year = Number(input.value); draw(); });
+      return [make('span', '', { class: 'arrow-left', role: 'button', onclick: () => move(-1) }), make('span', LONG[month]), input, make('span', '', { class: 'arrow-right', role: 'button', onclick: () => move(1) })];
+    }
+    const arrows = [make('button', '‹', { type: 'button', title: 'Previous month', onclick: () => move(-1) }), make('button', '›', { type: 'button', title: 'Next month', onclick: () => move(1) })];
+    if (head === 'both') return [make('a', '«', { class: 'year-back', onclick: () => move(-12) }), make('a', '‹', { onclick: () => move(-1) }), make('b', `${two(month + 1)}/${year}`), make('a', '›', { onclick: () => move(1) }), make('a', '»', { onclick: () => move(12) })];
+    return [arrows[0], make(head === 'title' ? 'a' : 'span', `${LONG[month]} ${year}`, head === 'title' ? { class: 'title', onclick: () => { view = 'years'; draw(); } } : {}), arrows[1]];
+  };
+
+  const draw = () => {
+    drop.replaceChildren();
+    if (view === 'years') {
+      const from = Math.floor(year / 12) * 12;
+      const cells = Array.from({ length: 12 }, (_, i) => make(cell, String(from + i), { onclick: () => { year = from + i; if (first === 'years') take(new Date(year, 0, 1)); else { view = 'months'; draw(); } } }));
+      return drop.append(row([make('button', 'Earlier', { type: 'button', onclick: () => { year -= 12; draw(); } }), make('span', `${from} – ${from + 11}`), make('button', 'Later', { type: 'button', onclick: () => { year += 12; draw(); } })]), ...rows(cells, 4));
+    }
+    if (view === 'months') {
+      const cells = LONG.map((name, i) => make(cell, name.slice(0, 3), { onclick: () => { month = i; if (first === 'months') take(new Date(year, i, 1)); else { view = 'days'; draw(); } } }));
+      return drop.append(row([make('button', '', { type: 'button', 'aria-label': 'Previous year', onclick: () => { year--; draw(); } }), make('span', String(year)), make('button', '', { type: 'button', 'aria-label': 'Next year', onclick: () => { year++; draw(); } })]), ...rows(cells, 4));
+    }
+    // Six weeks, with the days of the months before and after
+    const start = new Date(year, month, 1 - new Date(year, month, 1).getDay());
+    const cells = Array.from({ length: 42 }, (_, i) => {
+      const day = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+      const isOff = !!earliest && day < earliest;
+      const el = make(cell, String(day.getDate()), { class: isOff ? 'off disabled' : day.getMonth() === month ? '' : 'other-month', ...(cell === 'button' ? { type: 'button' } : {}) });
+      if (!isOff) el.addEventListener('click', () => { if (!waits) return take(day); picked = day; el.style.background = '#cde'; });
+      return el;
+    });
+    drop.append(row(header()), row(['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map(name => make('span', name))), ...rows(cells, 7));
+    if (waits) drop.append(make('button', 'Cancel', { type: 'button', onclick: close }), make('button', 'OK', { type: 'button', onclick: () => { if (picked) take(picked); } }));
+  };
+
+  const show = () => {
+    if (drop) return;
+    state.opened[id] = (state.opened[id] || 0) + 1;
+    drop = make('div', '', { class: 'drop' });
+    draw();
+    (cell === 'a' ? document.body : box.parentElement).append(drop); // Some hang at the end of the page
+  };
+  const opener = opensBy === 'icon' ? box.parentElement.querySelector('button') : box;
+  opener.addEventListener(opensBy === 'focus' ? 'focus' : 'click', () => setTimeout(show, 60));
+  document.addEventListener('mousedown', (e) => { if (drop && !drop.contains(e.target) && !box.parentElement.contains(e.target)) close(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+}
+
+const dmy = (d) => `${two(d.getDate())}/${two(d.getMonth() + 1)}/${d.getFullYear()}`;
+calendar('dob', { head: 'lists', cell: 'a', write: dmy });
+calendar('from1', { head: 'arrows', write: d => `${d.getDate()} ${LONG[d.getMonth()].slice(0, 3)} ${d.getFullYear()}`, opensBy: 'focus' });
+calendar('to1', { head: 'both', cell: 'td', write: d => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}` });
+calendar('from2', { head: 'year box', cell: 'span', write: d => `${two(d.getMonth() + 1)}/${two(d.getDate())}/${d.getFullYear()}` });
+calendar('to2', { head: 'arrows', write: dmy, earliest: new Date(2026, 10, 1) }); // Nothing before November 2026
+calendar('from3', { head: 'title', write: d => `${LONG[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`, opensBy: 'icon', waits: true });
+calendar('passed', { view: 'years', write: d => String(d.getFullYear()) });
+</script>
+</body>
+</html>

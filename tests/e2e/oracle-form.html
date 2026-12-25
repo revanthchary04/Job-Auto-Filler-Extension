@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Software Engineer — Apply</title>
+  <style>
+    body { font: 15px system-ui; max-width: 700px; margin: 24px auto; }
+    .input-row { margin: 12px 0; }
+    .input-row__label { display: block; }
+    .datepicker-row__lists, .phone-row { display: flex; gap: 8px; }
+    [role="listbox"] { border: 1px solid #999; background: #fff; max-width: 320px; }
+    [role="option"] { padding: 4px 8px; cursor: pointer; }
+    .apply-flow-profile-item-tile, .beautiful-timeline-item { border: 1px solid #ccc; margin: 6px 0; padding: 6px; }
+    .beautiful-timeline { display: flex; gap: 24px; }
+    .oj-helper-hidden-accessible { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .input-row__validation { color: #b00; }
+  </style>
+</head>
+<body>
+<!--
+  A stand-in for Oracle Recruiting's application (careers.oracle.com, *.oraclecloud.com), written
+  for these tests. It carries the class names OriginFill looks for and behaves like the real form
+  where that matters:
+  - lists close as soon as the cursor is elsewhere, and ignore what is typed without it
+  - a fresh entry form gets the cursor in its first box a moment after it opened
+  - a hint comes up before the form for a job or a school
+  - picking a country draws the address again; some countries' lists have a label without a box
+  - jobs, schools and skills are added one at a time, and checked when they are kept
+
+  /apply/section/1  who you are        ?country=United%20States  the country it starts with
+  /apply/section/2  jobs, schools, skills   ?layout=timeline  ?import=1  ?import=other
+                    ?layout=short: no dates for a school, Yes / No buttons, years for a skill
+                    ?import=one: one school is in the list already
+  /apply/section/3  questions
+-->
+<h1>Software Engineer</h1>
+<main class="apply-flow"><div id="section" class="apply-flow-section"></div><button id="next" type="button">Next</button></main>
+<script>
+  'use strict';
+  const query = new URLSearchParams(location.search);
+  const state = window.__mockState = { values: {}, education: [], experience: [], skills: [], links: [], files: {}, hints: 0, submitted: false };
+  const section = document.getElementById('section');
+  const later = (ms, fn) => setTimeout(fn, ms);
+  let count = 1;
+
+  const make = (html) => {
+    const template = document.createElement('template');
+    template.innerHTML = html.trim();
+    return template.content.firstElementChild;
+  };
+  const block = (title, required) => {
+    const region = make(`<div class="apply-flow-block" role="region" aria-label="${title}"><h2 class="apply-flow-block__title${required ? ' apply-flow-block__title--required' : ''}">${title}</h2></div>`);
+    section.append(region);
+    return region;
+  };
+
+  // ─── Boxes ─────────────────────────────────────────────────────
+
+  function textBox({ name, label, required, type = 'text', value = '', readonly, onChange = () => {} }) {
+    const id = `${name}-${count++}`;
+    const row = make(`<div class="input-row"><label class="input-row__label" for="${id}">${label}${required ? ' <span aria-hidden="true">*</span>' : ''}</label>
+      ${type === 'textarea' ? `<textarea id="${id}" name="${name}"></textarea>` : `<input type="${type}" id="${id}" name="${name}"${readonly ? ' readonly' : ''}${required ? ' aria-required="true"' : ''}>`}</div>`);
+    const input = row.querySelector('input, textarea');
+    input.value = value;
+    input.addEventListener('input', () => onChange(input.value));
+    return row;
+  }
+
+  function tickBox({ name, label, checked = false, disabled = false, onChange = () => {} }) {
+    const id = `${name}-${count++}`;
+    const row = make(`<div class="input-row"><input type="checkbox" id="${id}" name="${name}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}> <label for="${id}">${label}</label></div>`);
+    row.querySelector('input').addEventListener('change', event => onChange(event.target.checked));
+    return row;
+  }
+
+  /** A question with a button for each answer. */
+  function pills({ name, label, options = ['Yes', 'No'], onPick }) {
+    const id = `${name}-${count++}`;
+    const row = make(`<div class="input-row input-row--has-picker"><label class="input-row__label" for="${id}">${label}</label>
+      <div class="input-row__control-container"><ul role="radiogroup" aria-label="${label}">${options.map(option => `<li role="presentation"><button type="button" role="radio" aria-checked="false"><span> ${option}</span></button></li>`).join('')}</ul></div></div>`);
+    row.addEventListener('click', (event) => {
+      const button = event.target.closest('[role="radio"]');
+      if (!button) return;
+      row.querySelectorAll('[role="radio"]').forEach(other => other.setAttribute('aria-checked', String(other === button)));
+      onPick(button.textContent.trim());
+    });
+    return row;
+  }
+
+  /**
+   * What makes an input a list. Its options are drawn in `popup`; `find` gives those for a text,
+   * at once or after asking the server.
+   */
+  function makeList(input, popup, { find, value = '', onPick = () => {} }) {
+    let chosen = value;
+    let asked = 0;
+    input.value = value;
+    const close = () => {
+      asked++;
+      popup.replaceChildren();
+      popup.hidden = true;
+      input.setAttribute('aria-expanded', 'false');
+    };
+    const show = async (text) => {
+      const turn = ++asked;
+      const options = await find(text);
+      if (turn !== asked || document.activeElement !== input) return;
+      popup.replaceChildren(...(options.length ? options : ['No results found']).map((option) => {
+        const el = make(options.length ? `<div role="option">${option}</div>` : `<div class="no-results">${option}</div>`);
+        el.addEventListener('mousedown', event => event.preventDefault()); // The cursor stays in the box
+        if (options.length) el.addEventListener('click', () => { chosen = option; input.value = option; close(); onPick(option); });
+        return el;
+      }));
+      popup.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+    };
+    input.addEventListener('click', () => { if (document.activeElement === input) show(''); });
+    input.addEventListener('input', () => { if (document.activeElement === input) show(input.value); });
+    input.addEventListener('focusout', () => { close(); input.value = chosen; });
+    popup.hidden = true;
+  }
+
+  const among = (options) => (text) => options.filter(option => option.toLowerCase().includes(text.toLowerCase()));
+  const fromServer = (options) => (text) => new Promise(resolve => later(120, () => resolve(among(options)(text))));
+
+  /** The list drawn in most places. `inside`: its name is drawn in the box ("Month"). */
+  function listBox({ name, label, find, value, onPick, required, inside = '', labelled = '' }) {
+    const id = `${name}-${count++}`;
+    const row = make(`<div class="input-row input-row--has-picker">
+      ${labelled ? '' : `<label class="input-row__label" for="${id}">${label}${required ? ' <span aria-hidden="true">*</span>' : ''}</label>`}
+      <div class="cx-select-container"><div class="input-field-container">
+        ${inside ? `<span id="inside-${id}" class="input-field__label">${inside}</span>` : ''}
+        <input type="text" id="${id}" name="${name}" role="combobox" autocomplete="none" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="${id}-listbox" aria-expanded="false"
+          ${required ? 'aria-required="true"' : ''} ${labelled ? `aria-labelledby="${labelled} inside-${id}"` : ''}>
+        <button type="button" tabindex="-1" aria-label="Open the drop-down list for ${label}.">▾</button>
+      </div></div></div>`);
+    const popup = make(`<div role="listbox" id="${id}-listbox"></div>`);
+    row.append(popup);
+    makeList(row.querySelector('input'), popup, { find, value, onPick });
+    return row;
+  }
+
+  /** The other list, for places: its label names a box that isn't there. */
+  function searchBox({ name, label, options, onPick }) {
+    const id = count++;
+    const row = make(`<div class="input-row geo-hierarchy-form-element"><label class="input-row__label" for="${name}-${id}"><span>${label}</span></label>
+      <div class="input-row__control-container"><oj-combobox-one id="oj-combobox-${id}"><div role="presentation"><div role="presentation"><div>
+        <input type="text" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" id="oj-combobox-${id}|input" aria-controls="oj-results-${id}" placeholder=" "></div></div></div>
+        <div><ul role="listbox" id="oj-results-${id}"></ul></div><input tabindex="-1" aria-hidden="true" style="display: none"></oj-combobox-one></div></div>`);
+    const input = row.querySelector('[role="combobox"]');
+    makeList(input, row.querySelector('ul'), { find: fromServer(options), onPick });
+    input.addEventListener('focusout', () => {
+      row.querySelector('[role="alert"]')?.remove();
+      if (!input.value) row.querySelector('.input-row__control-container').append(make(`<p class="input-row__validation" role="alert">The ${label} field is required.</p>`));
+    });
+    return row;
+  }
+
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const numbers = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => String(from + i));
+
+  /** One date, in a list for each part of it. */
+  function dateLists({ name, label, required, parts = ['Month', 'Year'], onChange }) {
+    const id = `${name}-${count++}`;
+    const row = make(`<div class="datepicker-row input-row" aria-label="${label}"><label class="input-row__label" for="${id}"><span id="label-${id}">${label}</span>${required ? ' <span aria-hidden="true">*</span>' : ''}</label><div class="datepicker-row__lists"></div></div>`);
+    const picked = {};
+    const options = { Day: numbers(1, 31), Month: MONTHS, Year: numbers(1980, new Date().getFullYear() + 5).reverse() };
+    parts.forEach(part => row.lastElementChild.append(listBox({
+      name: `${part.toLowerCase()}-${name}`, label: part, inside: part, labelled: `label-${id}`, required, find: among(options[part]),
+      onPick: (value) => { picked[part] = value; onChange({ ...picked }); }
+    })));
+    return row;
+  }
+
+  // ─── 1: Who you are ────────────────────────────────────────────
+
+  const TITLES = ['Mrs.', 'DR.', 'De', 'Dipl. Ing.', 'Doctor', 'Frau', 'Mag.', 'Miss', 'Mr.', 'Ms.'];
+  const CODES = ['Canada (+1)', 'India (+91)', 'United Kingdom (+44)', 'United States (+1)'];
+  const COUNTRIES = ['Canada', 'India', 'United Kingdom', 'United States'];
+
+  function whoYouAre() {
+    const set = (name) => (value) => { state.values[name] = value; };
+    const importing = block('Import your profile');
+    importing.append(make('<div class="apply-flow-profile-import-awli"><label for="import">Import your profile from resume</label><input type="file" id="import"></div>'));
+    importing.querySelector('input').addEventListener('change', () => { state.files.import = true; });
+
+    const contact = block('Contact Information');
+    contact.append(
+      textBox({ name: 'lastName', label: 'Last Name', required: true, onChange: set('last') }),
+      textBox({ name: 'firstName', label: 'First Name', required: true, onChange: set('first') }),
+      listBox({ name: 'title', label: 'Title', find: among(TITLES), onPick: set('title') }),
+      textBox({ name: 'email', label: 'Email Address', type: 'email', value: 'someone@example.com', readonly: true, onChange: set('email') }),
+      tickBox({ name: 'emailPreferredFlag', label: 'Use for communication', checked: true, disabled: true })
+    );
+
+    // The code and the number are both called "Phone Number"
+    const start = query.get('country') || 'India';
+    let code = `+${CODES.find(c => c.startsWith(start)).match(/\d+/)[0]}`;
+    state.values.code = code;
+    const phone = make(`<div class="input-row"><label class="input-row__label" for="country-codes" id="phoneLabel">Phone Number <span aria-hidden="true">*</span></label>
+      <div class="phone-row" role="group" aria-labelledby="phoneLabel"><div><input type="text" id="country-codes" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="codes" aria-expanded="false"><div role="listbox" id="codes"></div></div>
+      <div><span class="phone-row__label">Phone Number</span><input type="tel" name="phoneNumber" aria-label="Phone Number" aria-required="true"></div></div></div>`);
+    const codeBox = phone.querySelector('#country-codes');
+    makeList(codeBox, phone.querySelector('#codes'), { find: among(CODES), value: code, onPick: (value) => { code = `+${value.match(/\d+/)[0]}`; state.values.code = code; later(0, () => { codeBox.value = code; }); } });
+    codeBox.addEventListener('focusout', () => later(0, () => { codeBox.value = code; }));
+    phone.querySelector('[type="tel"]').addEventListener('input', event => { // Keeps the digits
+      event.target.value = event.target.value.replace(/\D/g, '');
+      state.values.phone = event.target.value;
+    });
+    contact.append(phone, tickBox({ name: 'phonePreferredFlag', label: 'Use SMS for communication', onChange: set('sms') }));
+
+    const address = block('Address');
+    const parts = make('<div></div>');
+    address.append(listBox({ name: 'country', label: 'Country', required: true, value: start, find: among(COUNTRIES), onPick: (country) => { state.values.country = country; later(150, () => drawAddress(parts, country, set)); } }), parts);
+    state.values.country = start;
+    drawAddress(parts, start, set);
+  }
+
+  function drawAddress(parts, country, set) {
+    ['line1', 'line2', 'city', 'region', 'zip'].forEach(name => delete state.values[name]);
+    const line = (i, required) => textBox({ name: `addressLine${i}`, label: `Address Line ${i}`, required, onChange: set(`line${i}`) });
+    parts.replaceChildren(...(country === 'United States' ? [
+      line(1, true), line(2),
+      searchBox({ name: 'postalCode', label: 'ZIP Code', options: ['55912', '78701', '78702'], onPick: set('zip') }),
+      searchBox({ name: 'city', label: 'City', options: ['Austin', 'Dallas', 'San Francisco'], onPick: set('city') }),
+      searchBox({ name: 'region', label: 'State', options: ['CA', 'MN', 'TX'], onPick: set('region') })
+    ] : [
+      line(1, true), line(2), line(3),
+      listBox({ name: 'city', label: 'City or Town', required: true, find: fromServer(['BENGALURU', 'HYDERABAD', 'PUNE']), onPick: set('city') }),
+      listBox({ name: 'region', label: 'State', required: true, find: fromServer(['Karnataka', 'Maharashtra', 'Telangana']), onPick: set('region') }),
+      listBox({ name: 'postalCode', label: 'Postal Code', required: true, find: fromServer(['411001', '500001', '560001']), onPick: set('zip') })
+    ]));
+  }
+
+  // ─── 2: Jobs, schools and skills ───────────────────────────────
+
+  const SCHOOLS = ['JNTU Hyderabad', 'Osmania University', 'Other', 'Stanford University'];
+  const DEGREES = ['BE - Bachelor of Engineering', 'BT - Bachelor of Technology', 'HS - Higher Secondary', 'MS - Master of Science'];
+  const month = ({ Month, Year } = {}) => (Month && Year ? `${String(MONTHS.indexOf(Month) + 1).padStart(2, '0')}/${Year}` : '');
+  const period = ({ start, end, current }) => [month(start), current ? 'Present' : month(end)].filter(Boolean).join(' - ');
+
+  const isShort = query.get('layout') === 'short';
+  const KINDS = {
+    education: {
+      type: 106, title: 'Education', add: 'Add Education', side: 'right', timelineId: 'timeline-add-education-button', hint: 'Tick "Graduated" if you have finished your studies.', required: ['school', 'degree', 'major'],
+      heading: v => v.major, below: v => v.school,
+      draw: (v, set) => [
+        () => listBox({ name: 'educationalEstablishmentId', label: 'School', required: true, value: v.school, find: fromServer(SCHOOLS), onPick: set('school') }),
+        () => listBox({ name: 'contentItemId', label: 'Degree', required: true, value: v.degree, find: among(DEGREES), onPick: set('degree') }),
+        () => textBox({ name: 'major', label: 'Major', required: true, value: v.major, onChange: set('major') }),
+        ...(isShort ? [() => textBox({ name: 'gpa', label: 'GPA', onChange: set('gpa') })] : [
+          () => dateLists({ name: 'startDate', label: 'Start Date', onChange: set('start') }),
+          () => dateLists({ name: 'endDate', label: 'End Date', onChange: set('end') })]),
+        () => tickBox({ name: 'graduatedFlag', label: 'Graduated', onChange: set('graduated') }),
+        ...(isShort ? [() => pills({ name: 'latest', label: 'Most recent or current education', onPick: set('latest') })] : [])
+      ]
+    },
+    experience: {
+      type: 129, title: 'Experience', add: 'Add Experience', side: 'left', timelineId: 'timeline-add-experience-button', hint: 'Begin with your latest job.', required: ['employer', 'title', 'start'],
+      heading: v => v.title, below: v => v.employer,
+      draw: (v, set) => [
+        () => textBox({ name: 'employerName', label: 'Employer Name', required: true, value: v.employer, onChange: set('employer') }),
+        () => textBox({ name: 'jobTitle', label: 'Job Title', required: true, value: v.title, onChange: set('title') }),
+        () => tickBox({ name: 'currentJobFlag', label: 'Current Job', checked: v.current, onChange: set('current') }),
+        () => dateLists({ name: 'startDate', label: 'Start Date', required: true, onChange: set('start') }),
+        () => dateLists({ name: 'endDate', label: 'End Date', onChange: set('end') }),
+        () => textBox({ name: 'employerCity', label: 'Employer City', onChange: set('city') }),
+        () => listBox({ name: 'countryCode', label: 'Employer Country', find: among(COUNTRIES), onPick: set('country') }),
+        () => textBox({ name: 'responsibilities', label: 'Responsibilities', type: 'textarea', onChange: set('duties') })
+      ]
+    },
+    skills: {
+      type: 134, title: 'Skills', add: 'Add Skill', hint: '', required: ['name'], heading: v => v.name, below: () => '',
+      draw: (v, set) => [() => textBox({ name: 'skills', label: 'Skill', required: true, value: v.name, onChange: set('name') }),
+        ...(isShort ? [() => textBox({ name: 'yearsOfExp', label: 'Years of Experience', type: 'number', onChange: set('years') })] : [])]
+    }
+  };
+
+  /** Draw the lists in `box`: one each, or jobs and schools together in a timeline. */
+  function lists(kinds, { timeline = false } = {}) {
+    const region = block(timeline ? 'Experience and Education' : KINDS[kinds[0]].title, true);
+    const box = make(`<div class="${timeline ? 'timeline-container' : `profile-item-container standard-apply-flow-profile-item-${kinds[0]}-${KINDS[kinds[0]].type}`}"></div>`);
+    region.append(box);
+    let open = null; // { kind, entry, values }
+
+    const tile = (kind, entry) => {
+      const { heading, below, required } = KINDS[kind];
+      const isActive = open && open.entry === entry;
+      const missing = required.filter(name => !entry[name]).length;
+      const dates = kind === 'skills' ? '' : period(entry);
+      const el = make(timeline ? `<div class="beautiful-timeline-item"><div class="beautiful-timeline-item__title">${heading(entry) || ''}</div><div class="beautiful-timeline-item__subtitle">${below(entry) || ''}</div>
+          <div class="beautiful-timeline-item__info"><span class="oj-helper-hidden-accessible">From ${dates.replace(' - ', ' to ')}</span></div></div>`
+        : `<li class="apply-flow-profile-item-tile${isActive ? ' apply-flow-profile-item-tile--active' : ''}"${missing && !isActive ? ' data-profile-item-invalid="true"' : ''}>
+          <div class="apply-flow-profile-item-tile__summary-title">${heading(entry) || 'Unnamed'}</div><div class="apply-flow-profile-item-tile__summary-subtitle">${[below(entry), dates].filter(Boolean).join(' ')}</div>
+          ${missing ? `<div>Fields to fix: ${missing}</div>` : ''}</li>`);
+      const pencil = make(`<button type="button" class="${timeline ? 'beautiful-timeline-item__edit-icon' : 'apply-flow-profile-item-tile__edit-item-icon'}" aria-label="Edit">✎</button>`);
+      pencil.addEventListener('click', () => start(kind, entry));
+      if (timeline) el.addEventListener('mouseover', () => el.append(pencil));
+      else if (!isActive) el.append(pencil);
+      return el;
+    };
+
+    const draw = () => {
+      const adds = kinds.map(kind => {
+        const { add, type, timelineId } = KINDS[kind];
+        const button = make(`<button type="button" ${timeline ? `id="${timelineId}"` : `data-qa="add${type}"`}>${add}</button>`);
+        button.addEventListener('click', () => start(kind, null));
+        return button;
+      });
+      if (timeline) {
+        const column = (side) => make(`<div class="beautiful-timeline__column beautiful-timeline__column--${side}"></div>`);
+        const columns = { left: column('left'), right: column('right') };
+        if (!open) kinds.forEach(kind => columns[KINDS[kind].side].append(...state[kind].map(entry => tile(kind, entry))));
+        const both = make('<div class="beautiful-timeline"></div>');
+        both.append(columns.left, columns.right);
+        box.replaceChildren(...adds, both);
+      } else {
+        const list = make('<ul></ul>');
+        const [kind] = kinds;
+        list.append(...state[kind].map(entry => tile(kind, entry)));
+        if (open && !state[kind].includes(open.entry)) list.append(tile(kind, open.entry));
+        box.replaceChildren(list, ...adds);
+      }
+      adds.forEach(button => { button.disabled = !!open; });
+    };
+
+    const start = (kind, entry) => {
+      const show = () => {
+        open = { kind, entry: entry || {}, values: { ...entry } };
+        draw();
+        drawForm();
+      };
+      const { hint } = KINDS[kind];
+      if (!hint) return show();
+      state.hints++;
+      const dialog = make(`<dialog><p>${hint}</p><button type="button">OK</button></dialog>`);
+      dialog.querySelector('button').addEventListener('click', () => { dialog.close(); dialog.remove(); later(60, show); });
+      document.body.append(dialog);
+      dialog.showModal();
+    };
+
+    const drawForm = () => {
+      const { kind, entry, values } = open;
+      const isNew = !state[kind].includes(entry);
+      const form = make(`<div class="${timeline ? 'standard-apply-flow-timeline-form' : 'profile-item-content'}"></div>`);
+      const boxes = KINDS[kind].draw(values, name => (value) => { values[name] = value; });
+      const buttons = make(`<div><button type="button" class="save-btn">${isNew ? KINDS[kind].add : 'Save'}</button><button type="button" class="cancel-btn">Cancel</button></div>`);
+      box.append(form);
+      form.append(buttons);
+      boxes.forEach((drawBox, i) => later(i * 12, () => buttons.before(drawBox())));
+      // The page puts the cursor in the first box when the form has settled
+      later(boxes.length * 12 + 250, () => { if (form.isConnected) form.querySelector('input').focus(); });
+
+      const done = () => { open = null; draw(); };
+      buttons.querySelector('.cancel-btn').addEventListener('click', done);
+      buttons.querySelector('.save-btn').addEventListener('click', (event) => {
+        const button = event.target;
+        button.disabled = true;
+        form.querySelectorAll('.input-row__validation').forEach(message => message.remove());
+        later(150, () => {
+          button.disabled = false;
+          const missing = KINDS[kind].required.filter(name => !values[name]);
+          if (missing.length) return void buttons.before(make(`<p class="input-row__validation" role="alert">Fill in: ${missing.join(', ')}.</p>`));
+          Object.assign(entry, values);
+          if (isNew) state[kind].push(entry);
+          done();
+        });
+      });
+    };
+    draw();
+  }
+
+  function experience() {
+    if (query.get('import') === 'one') state.education.push({ school: 'Other', degree: 'MS - Master of Science', major: 'Computer Applications' });
+    else if (query.has('import')) { // What Oracle reads from a résumé, not always everything it needs
+      state.education.push({ school: 'Osmania University', major: 'Computer Science', start: { Month: 'August', Year: '2018' }, end: { Month: 'May', Year: '2022' } });
+      state.experience.push({ employer: 'Numpy Labs', title: 'Software Engineer', current: true });
+      if (query.get('import') === 'other') state.experience.push({ employer: 'Acme Analytics Pvt Ltd', title: 'SWE Intern', start: { Month: 'January', Year: '2022' }, end: { Month: 'June', Year: '2022' } });
+      state.skills.push({ name: 'Python' }, { name: 'Docker' });
+    }
+    if (query.get('layout') === 'timeline') lists(['experience', 'education'], { timeline: true });
+    else ['education', 'experience'].forEach(kind => lists([kind]));
+    lists(['skills']);
+
+    const documents = block('Supporting Documents and URLs');
+    documents.append(make('<div class="input-row"><label for="resume-upload">Upload Resume</label><input type="file" id="resume-upload"></div>'), textBox({ name: 'siteLink-1', label: 'Link 1', onChange: (value) => { state.links[0] = value; } }));
+    documents.querySelector('#resume-upload').addEventListener('change', event => { state.files.resume = event.target.files[0].name; });
+  }
+
+  // ─── 3: Questions ──────────────────────────────────────────────
+
+  function questions() {
+    const set = (name) => (value) => { state.values[name] = value; };
+    block('More About You').append(
+      dateLists({ name: 'earliestAvailableDate', label: 'Earliest available start date', required: true, parts: ['Day', 'Month', 'Year'], onChange: set('available') }),
+      listBox({ name: 'notice', label: 'What is your notice period?', required: true, find: among(['Immediate', '15 days', '30 days', '60 days']), onPick: set('notice') })
+    );
+    block('Diversity Information').append(listBox({ name: 'gender', label: 'Gender', find: among(['Female', 'Male', 'I choose not to disclose']), onPick: set('gender') }));
+    block('E-Signature').append(make('<p>By my e-signature below, I certify that I have read, understand and accept the foregoing statement.</p>'), textBox({ name: 'fullName', label: 'Full Name', required: true, onChange: set('signature') }));
+  }
+
+  // ─── The steps ─────────────────────────────────────────────────
+
+  const STEPS = { 1: whoYouAre, 2: experience, 3: questions };
+  const drawStep = () => {
+    section.replaceChildren();
+    STEPS[location.pathname.match(/\d+$/)[0]]();
+  };
+  document.getElementById('next').addEventListener('click', () => {
+    const at = Number(location.pathname.match(/\d+$/)[0]);
+    if (at === 3) { state.submitted = true; return; }
+    history.pushState({}, '', location.pathname.replace(/\d+$/, at + 1) + location.search);
+    drawStep();
+  });
+  drawStep();
+</script>
+</body>
+</html>

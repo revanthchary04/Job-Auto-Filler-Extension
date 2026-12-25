@@ -129,11 +129,11 @@ var OriginFillObserver = (() => {
     return lastSegment.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) || 'Application Form';
   }
 
-  /** Count visible form fields on the page. */
+  /** Count visible form fields on the page, and the buttons that add a job, school or skill. */
   function countFormFields() {
-    return OriginFillDom.deepQueryAll(document,
+    return OriginFillEntries.findAdds().length + OriginFillDom.deepQueryAll(document,
       'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, button[aria-haspopup="listbox"], ' +
-      '[role="radiogroup"], [role="combobox"], [data-automation-id="file-upload-drop-zone"]'
+      '[role="radiogroup"], [role="combobox"], [data-automation-id="file-upload-drop-zone"], ' + OriginFillOracle.ADD_BUTTONS
     ).filter(field => !field.closest('[data-originfill-ui]') && OriginFillDetector.isVisible(field)).length;
   }
 

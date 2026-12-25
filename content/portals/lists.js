@@ -26,16 +26,25 @@ var OriginFillLists = (() => {
    * Pick an entry of a list.
    *
    * @param {Object} list - `open()`; `read()` → { options, state }; `shown()`: what the box shows
-   *   as its value; `search(text)` if it can be searched; `close()`
+   *   as its value; `search(text)` if it can be searched; `close()`; `lost()`: whether the page
+   *   has moved on to another box, which closes the list
    * @param {string[]} candidates - The answer and its other wordings
-   * @param {{ fieldType?: string, place?: Object, allowOther?: boolean }} context - allowOther:
-   *   take "Other" / "Not listed" when nothing matches (colleges and courses)
+   * @param {{ fieldType?: string, place?: Object, allowOther?: boolean, mayCreate?: boolean }} context -
+   *   allowOther: take "Other" / "Not listed" when nothing matches (colleges and courses);
+   *   mayCreate: take 'Create "Pandas"' from a list that lets you add to it (skills)
    * @returns {Promise<{ success: boolean, note: string, usedOther?: boolean, options?: number }>}
    */
-  async function choose(list, candidates, { fieldType, place, allowOther } = {}) {
+  async function choose(list, candidates, { fieldType, place, allowOther, mayCreate } = {}) {
     const pick = (options) => Match.pickOption(options, candidates, { fieldType, place });
-    await list.open();
-    const first = await settle(list, { timeout: 900 });
+    // Forms put the cursor in their first box a moment after they open: do it over then
+    const settled = async (action, options) => {
+      for (let tries = 1; ; tries++) {
+        await action();
+        const found = await settle(list, options);
+        if (found || tries === 3 || !list.lost || !list.lost()) return found;
+      }
+    };
+    const first = await settled(() => list.open(), { timeout: 900 });
     let seen = first || [];
     let match = seen.length ? pick(seen) : null;
 
@@ -43,8 +52,7 @@ var OriginFillLists = (() => {
     const complete = seen.length > 0 && !SEARCHED_TYPES.has(fieldType) && seen.length < 60;
     let showing = signature(seen);
     const search = async (term, wanted, timeout = 3500) => {
-      await list.search(term);
-      const found = await settle(list, { timeout, unlike: showing, wanted });
+      const found = await settled(() => list.search(term), { timeout, unlike: showing, wanted });
       showing = signature(found);
       if (found && found.length) seen = found;
       return found;
@@ -61,9 +69,16 @@ var OriginFillLists = (() => {
       else if (match) match = pick(await search('', pick, 1500) || []);
     }
 
+    if (!match && mayCreate && list.search) {
+      const creating = (options) => (options || []).find(option => creates(option.text, candidates[0]));
+      const found = creating(seen) || creating(await search(candidates[0], creating, 1500));
+      match = found ? { ...found, text: candidates[0], confidence: 'exact' } : null;
+    }
     if (!match && allowOther) {
-      match = Match.pickOtherOption(seen);
-      for (const term of list.search && !complete ? ['Other', 'Not listed'] : []) {
+      // Seen before a search, it can be off the page by now
+      const onPage = (option) => (option && option.el.isConnected && OriginFillDom.isVisible(option.el) ? option : null);
+      match = onPage(Match.pickOtherOption(seen));
+      for (const term of list.search && !complete ? ['Other', 'Not listed', ''] : []) {
         if (match) break;
         const found = await search(term, Match.pickOtherOption, 2000);
         if (!found) break;
@@ -85,24 +100,37 @@ var OriginFillLists = (() => {
     return { success: true, text: match.text, note: match.confidence === 'exact' ? '' : `Selected "${match.text}"` };
   }
 
-  /** Pick several entries (skills, languages). Lists that hold one value get the first one offered. */
+  /** Whether an option adds what is typed: 'Create "Pandas"', 'Add new: Pandas', 'Pandas (new)'. */
+  function creates(option, typed) {
+    const added = String(option).match(/^\W*(?:create|add|use|new|insert)\b(?:\s+(?:a|new|custom|option|tag|skill|item|value))*\s*[:\-–]?\s*["'“”‘’«»]*(.+?)["'“”‘’«»]*\s*$/i) || String(option).match(/^\s*(.+?)\s*\((?:new|create|add)[^)]*\)\s*$/i);
+    return !!added && added[1].trim().toLowerCase() === String(typed).trim().toLowerCase();
+  }
+
+  /**
+   * Pick several entries (skills, languages). Lists that hold one value get the first one offered.
+   * `left`: the answers it didn't take; `offered`: whether it ever showed anything to pick.
+   */
   async function chooseMany(list, values, context) {
     const missing = [];
+    const left = [];
     const chosen = [];
+    let offered = false;
     for (const wordings of values) {
       if (chosen.length && !list.isMulti()) break;
       if (chosen.length === 0 || !list.has || !wordings.some(w => list.has(w))) {
-        const result = await choose(list, wordings, { ...context, allowOther: false });
+        const result = await choose(list, wordings, { ...context, allowOther: false, mayCreate: true });
+        offered = offered || result.success || result.options > 0;
         if (!result.success) {
           missing.push(wordings[0]);
+          left.push(wordings);
           continue;
         }
       }
       chosen.push(wordings[0]);
     }
-    if (chosen.length === 0) return { success: false, note: `Not in the list: ${missing.join(', ')}` };
+    if (chosen.length === 0) return { success: false, note: `Not in the list: ${missing.join(', ')}`, left, offered };
     if (!list.isMulti()) return { success: true, note: values.length > 1 ? `Takes one: chose "${chosen[0]}"` : '' };
-    return { success: true, note: missing.length ? `Not in the list: ${missing.join(', ')}` : '' };
+    return { success: true, note: missing.length ? `Not in the list: ${missing.join(', ')}` : '', left, offered };
   }
 
   /** Click an entry and make sure the box shows it. */
@@ -148,6 +176,7 @@ var OriginFillLists = (() => {
       const { options, state } = list.read();
       if (options.length === 0) {
         last = null;
+        if (list.lost && list.lost()) return true;
         if (state !== 'empty') emptySince = 0;
         else emptySince = emptySince || Date.now();
         // Some lists say "No options" while they are still asking the server
@@ -189,7 +218,7 @@ var OriginFillLists = (() => {
       terms = [...candidates].sort((a, b) => b.length - a.length);
     } else if (fieldType === 'degree') {
       const level = { bachelor: 'Bachelor', master: 'Master', doctorate: 'Doctor', associate: 'Associate', school: 'High School', diploma: 'Diploma' }[Match.degreeLevel(candidates[0])];
-      terms = [candidates[0], level];
+      terms = [candidates[0], Match.degreeName(candidates[0]), level];
     } else {
       terms = [candidates[0], candidates[1]];
     }
@@ -256,7 +285,9 @@ var OriginFillLists = (() => {
     if (input.value && input.value.trim()) return input.value.trim();
     const chips = chipsOf(input);
     if (chips.length) return chips.join(', ');
-    const skip = 'label, legend, button, svg, script, style, [role="listbox"], [role="option"], [role="log"], [role="status"], [aria-live], [class*="placeholder" i], [id*="placeholder" i], [class*="error" i], [class*="menu-notice"], [class*="indicator" i]';
+    // Its name can be drawn inside it, where the value will be
+    const names = (input.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => `, [id="${CSS.escape(id)}"]`).join('');
+    const skip = `label, legend, button, svg, script, style, [role="listbox"], [role="option"], [role="log"], [role="status"], [aria-live], [class*="placeholder" i], [id*="placeholder" i], [class*="error" i], [class*="menu-notice"], [class*="indicator" i]${names}`;
     let box = input.parentElement;
     for (let depth = 0; box && depth < 5; depth++, box = box.parentElement) {
       if (box.querySelector('label, legend') || box.matches('form, body')) break;
@@ -269,22 +300,29 @@ var OriginFillLists = (() => {
 
   /** "Select…", "Choose an option", "--": no value yet. ("Search engine" is one.) */
   const isPrompt = (text) => /^[\s.…:–—-]*$/.test(text) ||
-    /^[\s–—-]*(please\s+)?(select|choose|pick|enter|type|search|start\s+typing)(\s+(an?|the|your|one|from|for|to|here|options?|items?|values?|below)\b.*)?[\s.…:–—-]*$/i.test(text);
+    /^[\s–—-]*(please\s+)?(select|choose|pick|enter|type|search|start\s+typing)(\s+(an?|the|your|one|from|for|to|here|options?|items?|values?|below)\b.*)?[\s.…:–—-]*$|^[\s–—-]+none[\s–—-]+$|^none\s+selected$|^nothing\s+selected$|^[–—-]+$/i.test(text);
 
   function comboBoxOf(input) {
     return input.closest('[class*="-control"], [class*="__control"], .MuiAutocomplete-root, [class*="combobox" i], [class*="multiselect" i]') || input.parentElement;
   }
 
+  // What a picked entry is called in react-select, MUI, Ant Design, PrimeNG/PrimeReact, ng-select,
+  // Element, Vuetify, vue-multiselect and react-bootstrap-typeahead
+  const CHIPS = '[class*="multi-value__label"], [class*="multiValueLabel" i], .MuiChip-label, .ant-select-multiple .ant-select-selection-item-content, ' +
+    '.p-chips-token-label, .p-autocomplete-token-label, .p-multiselect-token-label, .p-chip-label, .ng-select-multiple .ng-value-label, .el-select__tags-text, .v-chip__content, .multiselect__tag > span, .rbt-token-label';
+
   /** The values already picked in a box that takes several. */
   function chipsOf(input) {
-    const box = comboBoxOf(input);
-    return box ? Array.from(box.querySelectorAll('[class*="multi-value__label"], [class*="multiValueLabel" i], .MuiChip-label'))
+    const box = input.closest('.ant-select-multiple, .p-chips, .p-autocomplete-multiple, .p-multiselect, .ng-select-multiple, .el-select, .v-autocomplete, .v-combobox, .rbt') || comboBoxOf(input);
+    return box ? Array.from(box.querySelectorAll(CHIPS))
       .map(el => OriginFillDom.getText(el)).filter(Boolean) : [];
   }
 
   function comboList(input) {
     let outside = null; // Options on the page before this list was opened belong to others
+    let others = null; // …and so do the boxes and buttons
     const before = input.value;
+    const active = () => input.getRootNode().activeElement || document.activeElement;
     const owned = () => {
       const id = input.getAttribute('aria-controls') || input.getAttribute('aria-owns');
       return id ? byId(input, id.split(/\s+/)[0]) : null;
@@ -309,11 +347,18 @@ var OriginFillLists = (() => {
       isMulti,
       has: (text) => chipsOf(input).some(chip => Match.isSameText(chip, text)),
       async open() {
-        if (outside === null) outside = new Set(OriginFillDom.deepQueryAll(document, SUGGESTION).filter(usable));
+        if (outside === null) {
+          outside = new Set(OriginFillDom.deepQueryAll(document, SUGGESTION).filter(usable));
+          others = new Set(OriginFillDom.deepQueryAll(document, 'input, select, textarea, button, a[href], [tabindex]').filter(el => el !== input && OriginFillDom.isVisible(el)));
+        }
         OriginFillDom.scrollIntoView(input);
         OriginFillDom.click(input, { andFocus: true });
       },
-      search: isPickOnly(input) ? null : async (text) => OriginFillDom.searchText(input, text),
+      lost: () => !!others && others.has(active()),
+      search: isPickOnly(input) ? null : async (text) => {
+        if (active() !== input) OriginFillDom.focus(input); // Lists ignore what's typed without it
+        OriginFillDom.searchText(input, text);
+      },
       read() {
         const options = elements().filter(el => usable(el) && !(outside && outside.has(el)))
           .map(el => ({ el, text: optionTextOf(el) }))
@@ -350,7 +395,12 @@ var OriginFillLists = (() => {
     const debug = () => OriginFillDom.sketch(field.wrapper || input.parentElement, 3);
 
     if (context.many && context.many.length) {
-      const result = await chooseMany(list, context.many, options);
+      const { left = [], offered, ...result } = await chooseMany(list, context.many, options);
+      // A box that also takes what isn't in its list: type it and press Enter
+      if (left.length && !isPickOnly(input) && (!offered || input.closest('.MuiAutocomplete-root:not(.MuiAutocomplete-hasPopupIcon)'))) {
+        const typed = await OriginFillTags.fill(input, left);
+        if (typed && typed.success) return typed;
+      }
       return result.success ? result : { ...result, debug: debug() };
     }
 

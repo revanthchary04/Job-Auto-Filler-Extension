@@ -719,8 +719,20 @@ describe('labels', () => {
     ['the last of several headings (Breezy)', '<div><h2>Experience</h2><h3>Work history</h3><a href="#">Add position</a><h3>Experience summary</h3><textarea id="x"></textarea></div>', 'Experience summary'],
     ['a "Required" of its own (Teamtailor)', '<label for="x">Name <sup aria-hidden="true">*</sup><span>Required</span></label><input id="x">', 'Name'],
     ['what the number is used for', '<div><label>Phone</label><input id="x"><small>We’ll only call you about this job.</small></div>', 'Phone'],
-    ['a heading and a text under it', '<div><h3>Contact</h3><p>City</p><input id="x"></div>', 'Contact City']
+    ['a heading and a text under it', '<div><h3>Contact</h3><p>City</p><input id="x"></div>', 'Contact City'],
+    ['what the form says is wrong', '<div><div><span>City</span></div><div><input id="x"><p role="alert">The City field is required.</p></div></div>', 'City'],
+    ['a list with a hidden box of its own (Oracle)', '<div><label>City</label><div><input id="x" role="combobox"><input aria-hidden="true" tabindex="-1"></div></div>', 'City']
   ])('%s', (_, html, label) => expect(labelOf(html)).toBe(label));
+
+  describe('far above the box', () => {
+    const under = (label, depth) => `<div>${label}${'<div>'.repeat(depth)}<input id="x">${'</div>'.repeat(depth)}</div>`;
+    test.each([
+      ['a <label> that has lost its box', under('<label for="gone">City</label>', 7), 'City'],
+      ['not one that belongs to another box', `${under('<label for="y">City</label>', 7)}<input id="y">`, ''],
+      ['nor any other text', under('<p>Where you live</p>', 7), ''],
+      ['nor past another box', `<div><label for="gone">City</label><div><input id="y">${under('', 4)}</div></div>`, '']
+    ])('%s', (_, html, label) => expect(labelOf(html) || '').toBe(label));
+  });
 });
 
 describe('a title before the name', () => {
@@ -731,12 +743,272 @@ describe('a title before the name', () => {
     return row && row.value;
   };
 
-  test.each(['Salutation', 'Title (Mr/Ms/Dr)', 'Prefix', 'Name prefix', 'Courtesy title'])('%s', label => expect(titleFor(label)).toBe('Ms'));
-  test.each(['Job title', 'Current title', 'Title', 'Title of your thesis', 'Phone prefix'])('not %s', label => expect(titleFor(label)).toBe(LEFT_ALONE));
+  test.each(['Salutation', 'Title (Mr/Ms/Dr)', 'Prefix', 'Name prefix', 'Courtesy title', 'Title', 'Mr/Mrs/Ms'])('%s', label => expect(titleFor(label)).toBe('Ms'));
+  test.each(['Job title', 'Current title', 'Title of your thesis', 'Phone prefix'])('not %s', label => expect(titleFor(label)).toBe(LEFT_ALONE));
+
+  describe('called only "Title"', () => {
+    const titles = (html) => {
+      document.body.innerHTML = `<form>${html}</form>`;
+      return OriginFillFiller.describeFields(titled, 'generic').filter(r => r.label === 'Title').map(r => [r.fieldType, r.value]);
+    };
+    const box = (id, label) => `<label for="${id}">${label}</label><input id="${id}">`;
+    const typeAhead = '<label for="t">Title</label><input id="t" role="combobox" aria-autocomplete="list" aria-haspopup="listbox">';
+    const YOURS = [['prefix', 'Ms']];
+
+    it('a list says by its options whose title it means', () => {
+      const list = (...options) => `<label for="t">Title</label><select id="t"><option value="">Select</option>${options.map(o => `<option>${o}</option>`).join('')}</select>`;
+      expect(titles(list('Mrs.', 'DR.', 'Dipl. Ing.', 'Mr.', 'Ms.'))).toEqual(YOURS);
+      expect(titles(list('Engineer', 'Analyst', 'Manager')).flat()).not.toContain('prefix');
+      expect(titles('<fieldset><legend>Title</legend><label><input type="radio" name="t"> Mr</label><label><input type="radio" name="t"> Ms</label></fieldset>')).toEqual(YOURS);
+    });
+
+    it('one that shows its options later goes by the boxes around it', () => {
+      expect(titles(box('l', 'Last Name') + box('f', 'First Name') + typeAhead + box('m', 'Middle Name'))).toEqual(YOURS);
+      expect(titles(box('c', 'Company') + typeAhead + box('d', 'Start date')).flat()).not.toContain('prefix');
+      expect(titles(box('q', 'Favourite book') + typeAhead).flat()).not.toContain('prefix');
+    });
+
+    it('a text box is no list', () => expect(titles(box('l', 'Last Name') + box('t', 'Title')).flat()).not.toContain('prefix'));
+  });
+
   test.each([
-    ['Mr', ['Mrs.', 'Mr.', 'Ms.'], 'Mr.'], ['Ms', ['Mr', 'Mrs', 'Ms'], 'Ms'], ['Ms', ['Mr', 'Mrs', 'Miss'], null], ['Dr', ['Mr.', 'Ms.', 'Dr.'], 'Dr.']
+    ['Mr', ['Mrs.', 'Mr.', 'Ms.'], 'Mr.'], ['Ms', ['Mr', 'Mrs', 'Ms'], 'Ms'], ['Ms', ['Mr', 'Mrs', 'Miss'], null], ['Dr', ['Mr.', 'Ms.', 'Dr.'], 'Dr.'],
+    ['Dr', ['Mr', 'Ms', 'Doctor'], 'Doctor'], ['Miss', ['Mr', 'Ms'], 'Ms'], ['Miss', ['Miss', 'Mr', 'Ms'], 'Miss'], ['Mrs', ['Mr', 'Mrs', 'Ms'], 'Mrs']
   ])('%s among %j is %s', (title, options, expected) => {
     const hit = OriginFillFuzzyMatch.pickOption(options.map(text => ({ text })), OriginFillFieldMapper.getValueAliases('prefix', title), { fieldType: 'prefix' });
     expect(hit ? hit.text : null).toBe(expected);
+  });
+});
+
+describe('a phone number and its code under one name', () => {
+  const rows = (html) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    return OriginFillFiller.describeFields(PROFILE, 'generic').map(r => [r.label, r.fieldType, r.value]);
+  };
+  const number = '<label for="n">Phone Number</label><input id="n" type="tel">';
+
+  it('the list holds the code', () => {
+    expect(rows(`<label for="c">Phone Number</label><input id="c" role="combobox" aria-autocomplete="list" aria-haspopup="listbox">${number}`))
+      .toEqual([['Phone Number – country code', 'phoneCountryCode', '+91'], ['Phone Number', 'phone', '***3210']]);
+  });
+
+  it('or which phone it is', () => {
+    expect(rows(`<label for="c">Phone</label><select id="c"><option value="">Select</option><option>Home</option><option>Mobile</option></select>${number}`)[0][1]).toBe('phoneType');
+  });
+
+  it('a type-ahead box by itself is for the number, a list isn\'t', () => {
+    expect(rows('<label for="c">Phone</label><input id="c" role="combobox" aria-autocomplete="list" aria-haspopup="listbox">')).toEqual([['Phone', 'phone', '***3210']]);
+    expect(rows('<label for="c">Phone</label><select id="c"><option>One</option><option>Two</option></select>').filter(r => r[2])).toEqual([]);
+  });
+});
+
+describe('what a site starts with', () => {
+  const list = (id, label, options, chosen) => `<label for="${id}">${label}</label><select id="${id}">${options.map(o => `<option${o === chosen ? ' selected' : ''}>${o}</option>`).join('')}</select>`;
+  const box = (id, label, value = '') => `<label for="${id}">${label}</label><input id="${id}" value="${value}">`;
+  const code = list('code', 'Country code', ['+1', '+44', '+91'], '+1');
+  const country = list('country', 'Country', ['India', 'United Kingdom', 'United States'], 'United States');
+  const filled = async (html) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    await OriginFillFiller.fillAll(PROFILE, 'generic', { fillDelay: 0, overwriteExisting: false });
+    return Array.from(document.querySelectorAll('input, select')).map(el => el.value);
+  };
+
+  it('a code beside an empty phone box and the country of an empty address aren\'t answers', async () => {
+    expect(await filled(code + box('phone', 'Phone number'))).toEqual(['+91', expect.stringContaining('98765')]);
+    expect(await filled(country + box('street', 'Address Line 1') + box('city', 'City'))).toEqual(['India', '12 MG Road', 'Hyderabad']);
+  });
+
+  it('they are once there is a number or an address', async () => {
+    expect(await filled(code + box('phone', 'Phone number', '5125550142'))).toEqual(['+1', '5125550142']);
+    expect((await filled(country + box('street', 'Address Line 1', '1 Main St') + box('city', 'City')))[0]).toBe('United States');
+  });
+
+  it('a country by itself is kept', async () => expect(await filled(country)).toEqual(['United States']));
+});
+
+describe('where a job or a school is', () => {
+  const placed = { ...PROFILE, education: [{ ...PROFILE.education[0], location: 'Pune, Maharashtra, India' }] };
+  test.each([
+    ['Employer City', 'Hyderabad'], ['Employer Country', 'India'], ['Company city', 'Hyderabad'], ['School City', 'Pune'], ['School State', 'Maharashtra'], ['University country', 'India'],
+    ['Employer City Code', LEFT_ALONE]
+  ])('%s', (label, expected) => {
+    document.body.innerHTML = `<form>${FORMS.text(label)}</form>`;
+    expect((OriginFillFiller.describeFields(placed, 'generic')[0] || {}).value).toBe(expected);
+  });
+});
+
+describe('whether you have graduated', () => {
+  const thisYear = new Date().getFullYear();
+  const planned = (question, endYear, level = 'B.Tech') => {
+    document.body.innerHTML = `<form><h3>Education</h3><label for="s">School</label><input id="s">${question}</form>`;
+    const profile = { ...PROFILE, education: [{ institution: 'JNTU Hyderabad', degree: level, endYear }] };
+    const row = OriginFillFiller.describeFields(profile, 'generic').find(r => r.fieldType === 'eduGraduated');
+    return row && [row.action, row.value, row.note];
+  };
+  const tick = '<label><input type="checkbox"> Graduated</label>';
+  const CHECK = 'This end date has passed in your profile — please check';
+
+  it('goes by the end date', () => {
+    expect(planned(tick, '05/2022')).toEqual(['fill', 'Yes', CHECK]);
+    expect(planned(FORMS.yesNo('Did you graduate?'), '05/2022')).toEqual(['fill', 'Yes', CHECK]);
+    expect(planned(FORMS.yesNo('Have you completed this degree?'), String(thisYear + 2))).toEqual(['fill', 'No', '']);
+  });
+
+  it('that says nothing without a date, or with only this year', () => {
+    [undefined, String(thisYear)].forEach(endYear => expect((planned(tick, endYear) || [])[0]).not.toBe('fill'));
+  });
+
+  test.each(['Graduated from high school', 'Graduated when?', 'I will have graduated by June', 'I completed my degree abroad', 'I received my degree from an accredited university'])('not: %s', label => {
+    expect(planned(`<label><input type="checkbox"> ${label}</label>`, '05/2022')).toBeUndefined();
+  });
+});
+
+describe('what you did in a job', () => {
+  it('goes in its "Responsibilities", under a heading that says "required" too', () => {
+    const profile = { ...PROFILE, workExperience: [{ ...PROFILE.workExperience[0], bullets: ['Built data tools'] }] };
+    document.body.innerHTML = `<form><h3>Experience (required)</h3><label for="c">Employer Name</label><input id="c">${FORMS.area('Responsibilities')}</form>`;
+    expect(OriginFillFiller.describeFields(profile, 'generic').map(r => [r.fieldType, r.value])).toEqual([['company', 'Infotech'], ['workBullets', 'Built data tools']]);
+  });
+
+  test.each([['Experience (required)', 'work'], ['Education - optional', 'education'], ['Required experience', null]])('%s: %s', (heading, section) => {
+    expect((OriginFillFieldMapper.sectionFromText(heading) || { section: null }).section).toBe(section);
+  });
+});
+
+describe('your signature', () => {
+  const NOTE = 'This is your signature — read what it says, then type your name yourself';
+  const planned = (html, profile = PROFILE) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    return OriginFillFiller.describeFields(profile, 'generic').map(r => [r.action, r.value || r.note]);
+  };
+  const under = (heading) => `<div><h2>${heading}</h2><p>I certify that what I have written is true.</p>${FORMS.text('Full Name')}</div>`;
+
+  test.each([
+    ['Signature', FORMS.text('Signature')], ['E-signature', FORMS.text('E-signature')], ['a name that signs', FORMS.text('Type your full name to sign')],
+    ['a name under its heading', under('E-Signature')], ['a named region', `<div role="region" aria-label="E-Signature">${FORMS.text('Full Name')}</div>`]
+  ])('is left to you: %s', (_, html) => expect(planned(html)).toEqual([['skip', NOTE]]));
+
+  test.each([
+    ['a name on its own', FORMS.text('Full Name')], ['under another heading', under('Your details')],
+    ['a form with a signature further down', `<div><h2>Signature</h2>${FORMS.text('Full Name')}<input aria-label="City"><input aria-label="State"><input aria-label="Country"></div>`]
+  ])('isn\'t: %s', (_, html) => expect(planned(html)[0]).toEqual(['fill', 'Asha Verma']));
+
+  it('unless you saved an answer for it', () => {
+    const saved = { ...PROFILE, answers: [{ question: 'E-signature', answer: 'Asha Verma' }] };
+    expect(planned(FORMS.text('E-signature'), saved)).toEqual([['fill', 'Asha Verma']]);
+  });
+});
+
+describe('a date in lists for its parts', () => {
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const upTo = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => String(from + i));
+  const OPTIONS = { Day: upTo(1, 31), Month: MONTHS, Year: upTo(1990, new Date().getFullYear() + 10) };
+  const fill = async (question, parts, changes = {}) => {
+    document.body.innerHTML = `<form>${parts.map((part, i) => `<label for="p${i}">${question} ${part}</label><select id="p${i}"><option value="">Select</option>${OPTIONS[part].map(o => `<option>${o}</option>`).join('')}</select>`).join('')}</form>`;
+    const { results } = await OriginFillFiller.fillAll({ ...PROFILE, ...changes, faq: { ...PROFILE.faq, ...changes.faq } }, 'generic', { fillDelay: 0 });
+    return { chosen: parts.map((_, i) => document.getElementById(`p${i}`).value), rows: results };
+  };
+
+  it('a notice period is that many days from today', async () => {
+    const day = new Date();
+    day.setDate(day.getDate() + 30);
+    const { chosen, rows } = await fill('Earliest available start date', ['Day', 'Month', 'Year'], { faq: { noticePeriod: '30 days' } });
+    expect(chosen).toEqual([String(day.getDate()), MONTHS[day.getMonth()], String(day.getFullYear())]);
+    expect(rows.map(r => [r.status, r.note.split(';')[0]])).toEqual(Array(3).fill(['attention', '"30 days" from today — please check']));
+  });
+
+  it('a saved date goes in part by part', async () => {
+    const answers = [{ question: 'Passport expiry', answer: '14 June 2031' }];
+    expect((await fill('Passport expiry', ['Day', 'Month', 'Year'], { answers })).chosen).toEqual(['14', 'June', '2031']);
+  });
+});
+
+describe('experience in years and months', () => {
+  const upTo = (to) => Array.from({ length: to + 1 }, (_, i) => `<option>${i}</option>`).join('');
+  const LISTS = ['Year', 'Month'].map((part, i) => `<label for="e${i}">Total experience (${part})</label><select id="e${i}"><option value="">Select</option>${upTo(i ? 11 : 30)}</select>`).join('');
+  const BOXES = ['Years', 'Months'].map((part, i) => `<label for="e${i}">Total Experience (in ${part})</label><input id="e${i}">`).join('');
+  const answered = (totalExperience) => ({ ...PROFILE, faq: { ...PROFILE.faq, totalExperience } });
+  const planned = (html, profile) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    return OriginFillFiller.describeFields(profile, 'generic').map(r => r.value);
+  };
+
+  test.each([['3 years', '3', '0'], ['3', '3', '0'], ['3.5 years', '3', '6'], ['3 years 4 months', '3', '4'], ['40 months', '3', '4'], ['0', '0', '0'], ['Fresher', 'Fresher', 'Fresher']])('%s: %s and %s', (total, ...expected) => {
+    expect([planned(LISTS, answered(total)), planned(BOXES, answered(total))]).toEqual([expected, expected]);
+  });
+
+  it('comes from a saved answer or your work history too', () => {
+    expect(planned(LISTS, { ...PROFILE, answers: [{ question: 'Total experience', answer: '2.5 years' }] })).toEqual(['2', '6']);
+    expect(planned(LISTS, { ...PROFILE, workExperience: [{ company: 'Infotech', jobTitle: 'Engineer', startDate: '2018-01', endDate: '2020-06' }] })).toEqual(['2', '6']);
+  });
+
+  it('fills both', async () => {
+    document.body.innerHTML = `<form>${LISTS}</form>`;
+    await OriginFillFiller.fillAll(answered('3 years'), 'generic', { fillDelay: 0 });
+    expect(['e0', 'e1'].map(id => document.getElementById(id).value)).toEqual(['3', '0']);
+  });
+});
+
+describe('a list that shows its own name', () => {
+  const valueOf = (html, label) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    const field = OriginFillGeneric.getFields({ profile: PROFILE }).find(f => f.label === label);
+    return field && OriginFillGeneric.readValue(field);
+  };
+  const list = (shown) => `<label id="l" for="x">Country</label><div class="picker"><span id="in">${shown}</span><input id="x" role="combobox" aria-haspopup="listbox" aria-autocomplete="list" aria-labelledby="l in"></div>`;
+
+  it('is empty when that is all it shows', () => {
+    expect(valueOf(list('Country'), 'Country Country') || valueOf(list('Country'), 'Country') || null).toBeNull();
+  });
+
+  it('for a month, with nothing but "Month"', () => {
+    const dated = (shown) => `<h3>Work experience</h3><label for="c">Company</label><input id="c"><div><span>Start date</span><div><select id="m" aria-label="Month"><option>${shown}</option></select><select id="y" aria-label="Year"><option>Year</option></select></div></div>`;
+    expect([valueOf(dated('Month'), 'Start date Month'), valueOf(dated('May'), 'Start date Month')]).toEqual([null, 'May']);
+  });
+});
+
+describe('a part of the form about someone else', () => {
+  const planned = (html) => {
+    document.body.innerHTML = `<form>${html}</form>`;
+    return OriginFillFiller.describeFields(PROFILE, 'generic').filter(r => r.action === 'fill').map(r => r.label);
+  };
+  const boxes = (id, ...labels) => labels.map((label, i) => `<label for="${id}${i}">${label}</label><input id="${id}${i}"${/mail/i.test(label) ? ' type="email"' : /phone/i.test(label) ? ' type="tel"' : ''}>`).join('');
+  const OTHERS = boxes('o', 'First name', 'Last name', 'Company', 'Job title', 'Phone', 'Email', 'City', 'Date of birth', 'Gender', 'Link 1');
+
+  test.each(['References', 'Reference 1', 'Professional references (optional)', 'Emergency contact', 'Emergency Contact Details', 'Next of kin', 'Nominee details', 'Family details', "Father's details"])('%s: left to you', heading => {
+    expect(planned(`<h3>${heading}</h3>${OTHERS}`)).toEqual([]);
+    expect(planned(`<fieldset><legend>${heading}</legend>${OTHERS}</fieldset>`)).toEqual([]);
+  });
+
+  it('and yours goes on after it', () => {
+    expect(planned(`${boxes('a', 'First name')}<h3>Emergency contact</h3>${boxes('b', 'First name', 'Phone')}<h3>Address</h3>${boxes('c', 'City')}`)).toEqual(['First name', 'City']);
+  });
+
+  test.each(['Reference: JR-10023', 'Reference 10023', 'Job reference', 'Family name and address', 'Employee referral'])('not: %s', heading => {
+    expect(planned(`<h3>${heading}</h3>${boxes('b', 'First name', 'Phone')}`)).toEqual(['First name', 'Phone']);
+  });
+});
+
+describe('boxes for links without a name', () => {
+  const linksFor = (labels, profile = PROFILE) => {
+    document.body.innerHTML = `<form>${labels.map((label, i) => `<label for="l${i}">${label}</label><input id="l${i}">`).join('')}</form>`;
+    const rows = OriginFillFiller.describeFields(profile, 'generic');
+    return labels.map(label => (rows.find(r => r.label === label && r.action === 'fill') || {}).value);
+  };
+
+  it('get your LinkedIn, GitHub and website, one each', () => {
+    expect(linksFor(['Link 1', 'Link 2', 'Link 3', 'Link 4'])).toEqual(['https://linkedin.com/in/asha', 'https://github.com/asha', 'https://asha.dev', LEFT_ALONE]);
+  });
+
+  it('but not one that has a box of its own', () => {
+    expect(linksFor(['LinkedIn', 'Link 1'])).toEqual(['https://linkedin.com/in/asha', 'https://github.com/asha']);
+  });
+
+  it('and nothing from an empty profile', () => {
+    expect(linksFor(['Link 1'], { ...PROFILE, personal: { firstName: 'Asha' } })).toEqual([LEFT_ALONE]);
+  });
+
+  test.each([['Projects', 'Link'], ['Certifications', 'Link'], ['Certifications', 'Link 1'], ['Work experience', 'URL 1'], ['Video introduction', 'Link']])('a link to something else: %s, %s', (heading, label) => {
+    expect(valueFor('text', label) && plan(`<h3>${heading}</h3>${FORMS.text(label)}`)).toBeUndefined();
   });
 });

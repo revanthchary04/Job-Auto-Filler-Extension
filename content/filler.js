@@ -42,6 +42,9 @@ var OriginFillFiller = (() => {
 
   /** Extra passes after the first one, for fields that appear while filling */
   const MAX_EXTRA_PASSES = 2;
+  /** "Add experience: Yes" opens the boxes for one more job, so there are more to come after it */
+  const OPENS_ANOTHER = ['moreWork', 'moreEducation'];
+  const MAX_PASSES = 15;
 
   // ─── Master Fill Function ──────────────────────────────────────
 
@@ -54,6 +57,8 @@ var OriginFillFiller = (() => {
    * @param {string} [options.section='all'] - Section to fill (personal, education, workExperience, all)
    * @param {number} [options.fillDelay=150] - Delay between fields in ms
    * @param {boolean} [options.overwriteExisting=true] - Replace values already in fields
+   * @param {{ section: string, index: number }} [options.turn] - The job or school the person
+   *   picked for a form that has room for one
    * @param {boolean} [options.automatic=false] - Nobody asked for this fill ("Auto-fill each new
    *   page"): only empty fields OriginFill hasn't been over yet, and none the person has edited
    * @param {Function} [options.onProgress] - Progress callback(current, total, fieldName)
@@ -82,6 +87,7 @@ var OriginFillFiller = (() => {
     const onComplete = options.onComplete || (() => {});
     const adapter = getAdapter(portalType);
     const isWanted = (field) => !_automatic || isUntouched(field);
+    OriginFillTurns.begin(options.turn);
 
     OriginFillLogger.time('Fill operation');
     OriginFillLogger.info(`Starting fill: portal=${portalType}, section=${section}`);
@@ -107,7 +113,7 @@ var OriginFillFiller = (() => {
         return null;
       }
 
-      if (fields.length === 0) {
+      if (fields.length === 0 && !OriginFillTurns.isDone()) {
         OriginFillLogger.warn('No fillable fields found after wait');
 
         // Log "Detected Fields" diagnostic snapshot in debug mode
@@ -134,63 +140,21 @@ var OriginFillFiller = (() => {
         return errorReport;
       }
 
-      const handled = new Set();
-      let processed = 0;
-
-      for (let pass = 0; pass <= MAX_EXTRA_PASSES && fields.length > 0; pass++) {
-        const total = processed + fields.length;
-
-        for (const field of fields) {
-          if (_cancelRequested) break;
-          if (!isWanted(field)) continue; // Edited while the others were being filled
-          handled.add(field.element);
-          _visited.add(signature(field));
-
-          const label = field.label || field.automationId || field.fieldType || 'field';
-          processed++;
-          onProgress(processed, total, label);
-          sendMessage(OriginFillMessages.FILL_PROGRESS, {
-            phase: 'filling',
-            current: processed,
-            total,
-            fieldName: label,
-            section
-          });
-
-          const outcome = await processField(field, profile, { adapter, overwrite });
-          if (!outcome) { // Nothing worth reporting
-            _unrecognized++;
-            continue;
-          }
-
-          const { followUp, ...result } = outcome;
-          recordResult(result, field.element, field);
-          // The "Please specify" box filled after picking "Other" gets its own row
-          if (followUp) {
-            handled.add(followUp.element);
-            recordResult(followUp.row, followUp.element, field);
-          }
-
-          if (result.status === OriginFillStatus.SUCCESS && result.changed && fillDelay > 0) {
-            await delay(fillDelay);
-          }
-        }
-
-        if (_cancelRequested) {
-          OriginFillLogger.warn('Fill cancelled by user');
-          break;
-        }
-
-        // Filling can reveal new fields: picking a Country rebuilds the address block,
-        // answering "Yes" opens follow-up questions.
-        await delay(300);
-        fields = filterBySection(adapter.getFields({ profile }), section)
-          .filter(f => !handled.has(f.element) && f.element.isConnected && isWanted(f));
-      }
+      const progress = { done: 0, total: 0 };
+      const step = (label) => {
+        progress.done++;
+        onProgress(progress.done, progress.total, label);
+        sendMessage(OriginFillMessages.FILL_PROGRESS, { phase: 'filling', current: progress.done, total: progress.total, fieldName: label, section });
+      };
+      await fillInTurn(fields, () => filterBySection(fieldsOn(adapter, profile), section),
+        { profile, adapter, overwrite, fillDelay, isWanted, progress, step });
+      if (_cancelRequested) OriginFillLogger.warn('Fill cancelled by user');
 
       // Generate report
+      OriginFillTurns.settle();
       const report = generateReport(_currentResults, portalType);
       report.cancelled = _cancelRequested;
+      keepTurns();
 
       OriginFillLogger.timeEnd('Fill operation');
       OriginFillLogger.fillReport(_currentResults);
@@ -232,20 +196,151 @@ var OriginFillFiller = (() => {
     }
   }
 
+  /**
+   * Fill fields one after another, then those that come up because of it: picking a Country
+   * rebuilds the address block, answering "Yes" opens follow-up questions.
+   * @param {Object[]} fields
+   * @param {() => Object[]} look - Finds the fields there are now
+   * @param {Object} run - What this fill works with: { profile, adapter, overwrite, fillDelay,
+   *   isWanted, progress, step, handled }; `handled`: set by a list for the entry it's filling,
+   *   whose boxes the page is done with too
+   */
+  async function fillInTurn(fields, look, run) {
+    const handled = new Set();
+    const isDone = (key) => {
+      handled.add(key);
+      if (run.handled) run.handled.add(key);
+    };
+    const filled = [];
+    const isBlank = (field) => isEmpty(run.adapter.readValue(field));
+    const keyOf = (field) => (field.control === 'entries' ? field.fieldType : field.element); // A list's button is often drawn again
+    // A box this fill has been over, drawn again since (the address, once the country is set), is a new one
+    const over = new Map();
+    const isWanted = (field) => run.isWanted(field) || (!isEdited(field) && over.has(signature(field)) && !over.get(signature(field)).isConnected);
+    let isUploaded = false;
+    let pass = 0;
+    let lastPass = MAX_EXTRA_PASSES;
+    const lookAgain = () => look().filter(f => !handled.has(keyOf(f)) && f.element.isConnected && isWanted(f) && !(isUploaded && f.fieldType === 'resume'));
+
+    const fillOne = async (field, options) => {
+      isDone(keyOf(field));
+      _visited.add(signature(field));
+      over.set(signature(field), field.element);
+      run.step(field.label || field.automationId || field.fieldType || 'field');
+      if (field.control === 'entries') {
+        await fillList(field, { ...run, handled });
+        return;
+      }
+
+      const outcome = await processField(field, run.profile, options);
+      if (!outcome) { // Nothing worth reporting
+        _unrecognized++;
+        return;
+      }
+
+      const { followUp, ...result } = outcome;
+      recordResult(result, field.element, field);
+      // The "Please specify" box filled after picking "Other" gets its own row
+      if (followUp) {
+        isDone(followUp.element);
+        recordResult(followUp.row, followUp.element, field);
+      }
+
+      if (result.changed && OPENS_ANOTHER.includes(field.fieldType)) lastPass = Math.min(pass + 1 + MAX_EXTRA_PASSES, MAX_PASSES);
+      if (field.fieldType === 'resume') isUploaded = isUploaded || !!result.changed;
+      else if (result.changed && !isBlank(field)) filled.push(field);
+      if (result.status === OriginFillStatus.SUCCESS && result.changed && run.fillDelay > 0) {
+        await delay(run.fillDelay);
+      }
+    };
+
+    // The résumé goes first: some sites read it and write your name, jobs and schools themselves.
+    // What they put in a box that was empty isn't something you typed
+    const uploads = run.handled || run.adapter !== OriginFillGeneric ? [] : fields.filter(f => f.fieldType === 'resume' && isWanted(f));
+    const blank = new Set(uploads.length ? fields.filter(f => f.control !== 'entries' && !uploads.includes(f) && isBlank(f)).map(signature) : []);
+    run.progress.total += uploads.length;
+    for (const upload of uploads) {
+      if (_cancelRequested) return;
+      await fillOne(upload, run);
+    }
+    if (uploads.length) fields = lookAgain();
+
+    for (; pass <= lastPass && fields.length > 0; pass++) {
+      run.progress.total += fields.length;
+      const presets = presetsAmong(fields, isBlank);
+      const isOurs = (field) => presets.has(field) || (isUploaded && blank.has(signature(field)) && !isEdited(field));
+      for (const field of fields) {
+        if (_cancelRequested) return;
+        // Edited while the others were being filled, or drawn again: the next pass finds the new one
+        if (!isWanted(field) || !field.element.isConnected) {
+          run.progress.total--;
+          continue;
+        }
+        await fillOne(field, isOurs(field) ? { ...run, overwrite: true } : run);
+      }
+      if (_cancelRequested) return;
+
+      await delay(300);
+      fields = lookAgain();
+    }
+
+    // Picking a state can empty the city chosen before it
+    for (const field of filled.filter(f => f.element.isConnected && isBlank(f))) {
+      if (_cancelRequested) return;
+      const outcome = await processField(field, run.profile, run);
+      if (!outcome) continue;
+      const { followUp, ...result } = outcome;
+      await delay(300);
+      recordResult(isBlank(field) ? { ...result, status: OriginFillStatus.FAILED, note: 'The form keeps emptying this box' } : result, field.element, field);
+    }
+  }
+
+  const ADDRESS = ['address', 'streetAddress', 'address2', 'city', 'state', 'zipCode'];
+
+  /**
+   * The lists that only show what the site starts with: the country code beside an empty phone
+   * box, the country of an empty address. Your number and address go with your own country, so
+   * these are set even when values already in a field are kept, unless you picked them yourself.
+   */
+  function presetsAmong(fields, isBlank) {
+    const belongsTo = (field) => {
+      if (field.fieldType === 'country') return fields.filter(f => ADDRESS.includes(f.fieldType) && f.index === field.index);
+      if (field.fieldType !== 'phoneCountryCode') return [];
+      const at = fields.indexOf(field);
+      const distance = (f) => Math.abs(fields.indexOf(f) - at);
+      return fields.filter(f => f.fieldType === 'phone').sort((a, b) => distance(a) - distance(b)).slice(0, 1);
+    };
+    return new Set(fields.filter(field => {
+      const parts = belongsTo(field);
+      return parts.length > 0 && parts.every(isBlank) && !isEdited(field);
+    }));
+  }
+
   function getAdapter(portalType) {
     return portalType === OriginFillPortals.WORKDAY ? OriginFillWorkday : OriginFillGeneric;
   }
 
   // ─── Automatic Fills ───────────────────────────────────────────
 
+  /** The fields on the page, those of a form with room for one job or school set to the one whose turn it is. */
+  function fieldsOn(adapter, profile) {
+    const fields = adapter.getFields({ profile });
+    return adapter === OriginFillGeneric ? OriginFillTurns.assign(fields, profile) : fields;
+  }
+
+  /** For when the form is saved on this page and comes back on another. */
+  function keepTurns() {
+    const turns = OriginFillTurns.toKeep();
+    if (turns) sendMessage(OriginFillMessages.KEEP_TURNS, { url: window.location.href, turns });
+  }
+
   /** A field by what it asks, so one drawn again (or a heading that changed) isn't new. */
   function signature(field) {
     return [window.location.pathname, field.section, field.index, field.label || field.automationId || field.fieldType].join('|');
   }
 
-  function isUntouched(field) {
-    return !_visited.has(signature(field)) && ![field.element, ...(field.controls || [])].some(el => _edited.has(el));
-  }
+  const isEdited = (field) => [field.element, ...(field.controls || [])].some(el => _edited.has(el));
+  const isUntouched = (field) => !_visited.has(signature(field)) && !isEdited(field);
 
   /**
    * Whether the form on the page is one OriginFill hasn't been over: the page just opened, or
@@ -255,7 +350,8 @@ var OriginFillFiller = (() => {
    * @returns {boolean}
    */
   function isNewForm(profile, portalType) {
-    const fields = getAdapter(portalType).getFields({ profile }).filter(f => !f.ignore);
+    if (!_filling) OriginFillTurns.begin();
+    const fields = fieldsOn(getAdapter(portalType), profile).filter(f => !f.ignore);
     const fresh = fields.filter(f => !_visited.has(signature(f)));
     return fresh.length > 0 && fresh.length >= fields.length / 2;
   }
@@ -270,6 +366,7 @@ var OriginFillFiller = (() => {
     if (!event.isTrusted) return;
     const path = event.composedPath().filter(node => node.nodeType === 1);
     if (path.some(node => node.id === 'originfill-panel-host')) return;
+    if (!_filling && (event.type === 'click' || event.key === 'Enter') && OriginFillTurns.notePress(path, event.type)) keepTurns();
     if (event.type === 'keydown') {
       if (_filling && _automatic) cancel();
       return;
@@ -294,7 +391,8 @@ var OriginFillFiller = (() => {
    * a Country) keeps a single row in the report: the latest one. Two fields with the same label
    * get a row each.
    */
-  function recordResult(result, element, field) {
+  function recordResult({ field: name, ...result }, element, field) {
+    result = { field: field.entryName ? `${name} (${field.entryName})` : name, ...result };
     const key = `${result.field}|${field.section || ''}|${field.index ?? ''}`;
     const existing = _currentResults.findIndex((r, i) => r.key === key && (_resultElements[i] === element || !_resultElements[i].isConnected));
     if (existing >= 0) {
@@ -341,13 +439,13 @@ var OriginFillFiller = (() => {
       const upload = await handleResumeUpload(field, profile, adapter);
       let status = OriginFillStatus.SUCCESS;
       if (!upload.fileName) status = OriginFillStatus.SKIPPED;          // Nothing saved to upload
-      else if (!upload.success || upload.note) status = OriginFillStatus.ATTENTION;
-      return row(status, upload.fileName || '—', upload.note, { changed: upload.success });
+      else if (!upload.already && (!upload.success || upload.note)) status = OriginFillStatus.ATTENTION;
+      return row(status, upload.fileName || '—', upload.note, { changed: upload.success && !upload.already });
     }
 
     const plan = decide(field, profile);
     if (plan.ignore) return null;
-    if (plan.skip) return row(OriginFillStatus.SKIPPED, '—', plan.skip.note, plan.skip.faq ? { faq: plan.skip.faq } : {});
+    if (plan.skip) return isWritten(field, adapter) ? null : row(OriginFillStatus.SKIPPED, '—', plan.skip.note, plan.skip.faq ? { faq: plan.skip.faq } : {});
     const { value, candidates, answerNote, common } = plan;
     // The person's own answer isn't a country, a degree… even when the label looks like one
     if (plan.own) field = { ...field, fieldType: null };
@@ -411,8 +509,13 @@ var OriginFillFiller = (() => {
       ? (result.debug || OriginFillDom.sketch(field.wrapper || field.element.parentElement, 3))
       : undefined;
 
-    return row(status, maskSensitiveValue(value, field.fieldType), notes.filter(Boolean).join('; '), { changed: result.success, followUp, debug });
+    const went = field.series && result.success ? field.series.own() || value : value; // Whichever of yours its list had
+    return row(status, maskSensitiveValue(went, field.fieldType), notes.filter(Boolean).join('; '), { changed: result.success, followUp, debug });
   }
+
+  /** A text box that says something already, so nothing is left to answer there. */
+  const isWritten = (field, adapter) => ['text', 'textarea', 'richtext'].includes(field.control) &&
+    typeof adapter.readValue === 'function' && !isEmpty(adapter.readValue(field));
 
   /**
    * What goes in a field, without touching the page: the value and where it came from, or why
@@ -429,12 +532,31 @@ var OriginFillFiller = (() => {
     // "First Name (as on passport)" asks for the name, not about the passport
     const asked = field.unnamed ? '' : field.fieldType ? OriginFillFieldMapper.plainLabel(label) : label;
     const saved = OriginFillFieldMapper.findSavedAnswer(profile, asked);
-    const common = OriginFillFAQ.find(profile, asked, field.contextText, { control: singleBox ? 'checkbox' : field.control });
+    const found = field.section === OriginFillFieldMapper.SOMEONE_ELSE ? null
+      : OriginFillFAQ.find(profile, asked, field.contextText, { control: singleBox ? 'checkbox' : field.control, polar: field.polar, parts: field.nameParts });
+    if (found && field.again && ['currentSalary', 'inHandSalary', 'reasonForChange'].includes(found.entry.id)) {
+      return field.required ? { skip: { note: 'This is about an earlier job — answer it yourself' } } : { ignore: true };
+    }
+    // "Summary" or "Years of experience" of one job, school or skill isn't about you as a whole
+    const isOfEntry = found && ((field.ofItem && !/\b(total|overall)\b/i.test(label)) || (found.entry.id === 'summary' && (field.entry || field.section === 'education') && !/\b(professional|profile|career|experience|personal|your)\b/i.test(label)) ||
+      (found.entry.id === 'totalExperience' && field.entry && !/\b(total|overall)\b/i.test(label)));
+    const common = isOfEntry ? null : found;
     const sensitive = OriginFillFieldMapper.isSensitiveText(
       `${asked} | ${OriginFillFieldMapper.hintToWords(field.automationId || '')}`,
       { isTextarea: field.control === 'textarea' || field.control === 'richtext' }
     );
     const isQuestion = sensitive.isSensitive || !field.fieldType;
+
+    if (field.series && !saved) {
+      const items = itemsFor(field, profile);
+      if (items.length === 0) return field.required ? { skip: { note: 'You have no more of these in your profile' } } : { ignore: true };
+      return { value: items[0], candidates: null, answerNote: '', common: null, many: field.control === 'text' ? null : items.map(item => [...new Set([item, item.replace(/\s*\([^)]*\)/g, '')])]) };
+    }
+
+    if (field.isSignature) {
+      return saved ? { value: saved.answer, candidates: null, answerNote: saved.review || 'From your saved answers', common: null, own: true }
+        : { skip: { note: 'This is your signature — read what it says, then type your name yourself' } };
+    }
 
     const outside = !saved && OriginFillFieldMapper.outsidersEnter(profile, label);
     if (outside) return { value: outside.text, candidates: null, answerNote: `The form asks for this outside ${outside.country} — please check` };
@@ -442,6 +564,21 @@ var OriginFillFiller = (() => {
     // "If located in the US, in what city and state do you live?"
     const elsewhere = !saved && OriginFillFieldMapper.forPeopleElsewhere(profile, label, field.fieldType);
     if (elsewhere) return field.required ? { skip: { note: `Only for people in ${elsewhere}` } } : { ignore: true };
+
+    if (field.moneyPart) {
+      const answer = saved ? saved.answer : common && common.answer;
+      const options = answer ? OriginFillFormats.moneyWords(field.moneyPart, answer, (profile.personal || {}).country) : [];
+      return options.length ? { value: options[0], candidates: options, answerNote: '', own: true } : { ignore: true }; // The box for the amount asks
+    }
+
+    // Experience in two boxes: whole years, and the months over
+    const isWorkedOut = !saved && !!common && common.derived;
+    const split = field.amountPart && (saved || common) &&
+      OriginFillFormats.yearsAndMonths(saved ? saved.answer : isWorkedOut ? `${OriginFillFieldMapper.totalExperienceMonths(profile)} months` : common.answer);
+    if (split) {
+      return { value: String(split[field.amountPart]), candidates: null, common, own: true,
+        answerNote: saved ? 'From your saved answers' : isWorkedOut ? 'Worked out from your profile — please check' : 'From your common answers' };
+    }
 
     if (saved && isQuestion) return { value: saved.answer, candidates: null, answerNote: saved.review || 'From your saved answers', common, own: true };
     if (common && common.answer && isQuestion) {
@@ -459,12 +596,14 @@ var OriginFillFiller = (() => {
       return { value: common.answer, candidates: common.candidates, answerNote, common, own: true, place, isDate: !!common.entry.date, many: items.length > 1 ? items.map(item => [...new Set([item, item.replace(/\s*\([^)]*\)/g, '')])]) : null };
     }
     if (common && isQuestion) {
-      if (common.short) return field.required ? { skip: { note: 'Add more preferred locations in Settings → Common Questions' } } : { ignore: true };
+      if (common.short && field.ifNone) return { value: field.ifNone, candidates: null, answerNote: 'What the form asks for when there is no last name', common: null, own: true };
+      if (common.short) return field.required ? { skip: { note: common.entry.list ? 'Add more preferred locations in Settings → Common Questions' : 'Not in the name you gave in Settings → Common Questions' } } : { ignore: true };
       return { skip: askOnce(common) };
     }
     if (sensitive.isSensitive) return { skip: { note: sensitive.reason } };
     if (!field.fieldType) {
       // An unrecognised question: only worth reporting when the page requires an answer
+      if (CAPTCHA.test(label)) return { skip: { note: 'Type what the picture shows yourself' } };
       return field.required ? { skip: { note: 'Not in your profile — answer it yourself (or add a Saved Answer)' } } : { ignore: true };
     }
 
@@ -493,17 +632,26 @@ var OriginFillFiller = (() => {
     if (isEmpty(value)) {
       // Unchecked "I currently work here" with no current job is simply correct
       if (field.fieldType === 'isCurrent') return { ignore: true };
+      if (field.fieldType === 'lastName' && field.ifNone) return { value: field.ifNone, candidates: null, answerNote: 'What the form asks for when there is no last name', common: null, own: true };
       // A job you still have has no end date; ticking "I work here" usually takes the box away
       if (field.fieldType === 'workEndDate' && OriginFillFieldMapper.resolveFieldValue(profile, 'isCurrent', field.index)) {
+        if (field.endsToday) return { value: OriginFillFieldMapper.resolveFieldValue(profile, 'todayDate'), candidates: null, answerNote: 'Today, which the form asks for when you still work there' };
         return field.required && !field.hasCurrentBox ? { skip: { note: 'You still work here, but the form wants an end date' } } : { ignore: true };
       }
       return field.required || field.source === 'workday-exact' ? { skip: { note: missingValueNote(profile, field) } } : { ignore: true };
     }
+    if (field.fieldType === 'institution' && OriginFillFieldMapper.asksForBoard(field.asks || label) && !OriginFillFieldMapper.givesDegrees(value)) {
+      return field.required ? { skip: { note: 'Your profile has the college here, not its university or board' } } : { ignore: true };
+    }
+    if (field.fieldType === 'eduGraduated' && value === true) answerNote = 'This end date has passed in your profile — please check';
     // "Top 5 skills", "any three skills"
     const few = field.fieldType === 'skills' && Array.isArray(value) && OriginFillFieldMapper.howMany(label);
     if (few) value = value.slice(0, few);
+    // A box for one skill, with "Add a skill" for the next
+    if (field.oneOf && Array.isArray(value)) value = value[field.index || 0];
+    if (isEmpty(value)) return { ignore: true };
     if (field.fieldType === 'gpa') {
-      const wrongScale = OriginFillFormats.wrongScale(String(value), label, field.element);
+      const wrongScale = OriginFillFormats.wrongScale(String(value), field.asks || label, field.element, field.hasPercentBox);
       if (wrongScale) return { skip: { note: wrongScale } };
     }
     if (!answerNote && !field.entry && ['company', 'jobTitle'].includes(field.fieldType) && OriginFillFieldMapper.asksForCurrentJob(label)) {
@@ -512,6 +660,27 @@ var OriginFillFiller = (() => {
     }
     return { value, candidates, answerNote, common, own, place: OriginFillFieldMapper.placeOf(profile, field.fieldType, field.index) };
   }
+
+  /**
+   * What can go in one of several boxes for the same thing ("Skill 1", "Skill 2"), best first: the
+   * one it holds, else those that aren't in another box.
+   * @returns {string[]}
+   */
+  function itemsFor({ series }, profile) {
+    const known = series.of === 'languages' ? (OriginFillFAQ.find(profile, 'Languages known', '', { control: 'text' }) || {}).answer
+      : OriginFillFieldMapper.resolveFieldValue(profile, series.of);
+    const all = (Array.isArray(known) ? known : String(known || '').split(/\s*[,;\n]\s*(?![^()]*\))/)).map(item => String(item).trim()).filter(Boolean);
+    const type = series.of === 'languages' ? null : series.of;
+    const isIt = (text, item) => !!OriginFillFuzzyMatch.pickOption([{ text }], OriginFillFieldMapper.getValueAliases(type, item).map(String), { fieldType: type });
+    const others = series.others();
+    const left = all.filter(item => !others.some(text => isIt(text, item)));
+    const own = series.own();
+    const held = own ? left.findIndex(item => isIt(own, item)) : -1;
+    return held >= 0 ? [left[held], ...left.filter((_, i) => i !== held)] : left.slice(series.before());
+  }
+
+  // The letters in a picture that show you're a person
+  const CAPTCHA = /\bcaptcha\b|\b(?:enter|type)\s+(?:in\s+)?(?:the\s+)?(?:text|characters?|letters?|code|numbers?|digits?|words?)\s+(?:(?:as\s+)?(?:shown|displayed|seen)|(?:that\s+)?you\s+see|(?:in|from)\s+the\s+(?:image|picture)|above|below)\b/i;
 
   /** A lone tick box: it is ticked or not, there is nothing to choose. */
   function isSingleBox(field) {
@@ -541,11 +710,12 @@ var OriginFillFiller = (() => {
    */
   function describeFields(profile, portalType) {
     const adapter = getAdapter(portalType);
-    const fields = adapter.getFields({ profile });
+    if (!_filling) OriginFillTurns.begin();
+    const fields = fieldsOn(adapter, profile);
     const seen = new Set(fields.flatMap(f => f.controls || [f.element]));
     const rows = fields.map(field => {
       const isFile = field.fieldType === 'resume';
-      const plan = isFile ? { value: '(your résumé)' } : decide(field, profile);
+      const plan = isFile ? { value: '(your résumé)' } : field.control === 'entries' ? planList(field, profile) : decide(field, profile);
       return {
         label: field.label,
         fieldType: field.fieldType || null,
@@ -561,8 +731,8 @@ var OriginFillFiller = (() => {
     // Labelled controls no field was made for
     document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, [role="combobox"], [role="radiogroup"], [role="listbox"]').forEach(el => {
       if (seen.has(el) || el.closest('#originfill-panel-host') || el.getAttribute('aria-hidden') === 'true' || !OriginFillDom.isVisible(el)) return;
-      // A group box around options already counted isn't a question of its own
-      if (el.matches('[role="radiogroup"], [role="listbox"]') && Array.from(seen).some(c => c && c.nodeType === 1 && el.contains(c))) return;
+      // A group box around options already counted, or a list around its text box, isn't a question of its own
+      if (el.matches('[role="radiogroup"], [role="listbox"], [role="combobox"]') && Array.from(seen).some(c => c && c.nodeType === 1 && el.contains(c))) return;
       if (el.type === 'radio' && seen.has(el.form && el.name ? el.form.elements[el.name] : null)) return;
       const label = OriginFillDetector.getInputLabel(el);
       if (!label) return;
@@ -587,7 +757,7 @@ var OriginFillFiller = (() => {
   async function refillFields(elements, profile, portalType) {
     if (_filling || !_lastReport) return null;
     const adapter = getAdapter(portalType);
-    const fields = adapter.getFields({ profile });
+    const fields = fieldsOn(adapter, profile);
     _filling = true;
     try {
       for (const element of elements) {
@@ -607,6 +777,272 @@ var OriginFillFiller = (() => {
     } finally {
       _filling = false;
     }
+  }
+
+  /**
+   * Put another job or school in a form that has room for one, as picked in the report.
+   * @param {{ section: string, index: number }} turn
+   * @param {Object} profile
+   * @param {string} portalType
+   * @returns {Promise<Object|null>} The updated report
+   */
+  async function fillTurn(turn, profile, portalType) {
+    if (_filling || !_lastReport) return null;
+    const adapter = getAdapter(portalType);
+    _filling = true;
+    _cancelRequested = false;
+    try {
+      OriginFillTurns.begin(turn);
+      const look = () => fieldsOn(adapter, profile).filter(field => OriginFillTurns.isIn(turn.section, field));
+      const fields = look();
+      // Their rows are written anew
+      const boxes = new Set(fields.map(field => field.element));
+      const kept = _currentResults.map((result, i) => ({ result, element: _resultElements[i] }))
+        .filter(({ result, element }) => !boxes.has(element) && (element.isConnected || !result.key.includes(`|${turn.section}|`)));
+      _currentResults = kept.map(({ result }) => result);
+      _resultElements = kept.map(({ element }) => element);
+      fields.forEach(field => { if (decide(field, profile).value === undefined) empty(field); }); // What the one before had
+      await fillInTurn(fields, look, { profile, adapter, overwrite: true, fillDelay: 0, isWanted: () => true, progress: { done: 0, total: 0 }, step: () => {} });
+
+      OriginFillTurns.settle();
+      keepTurns();
+      const { elapsed, elapsedFormatted } = _lastReport;
+      _lastReport = { ...generateReport(_currentResults, portalType), elapsed, elapsedFormatted };
+      sendMessage(OriginFillMessages.FILL_COMPLETE, _lastReport);
+      return _lastReport;
+    } finally {
+      _filling = false;
+    }
+  }
+
+  /** Empty a box or list; other kinds can only be changed to something else. */
+  function empty(field) {
+    const { element, control } = field;
+    const isList = element.tagName === 'SELECT' && !element.multiple;
+    if (!['text', 'textarea', 'native-date', 'combobox'].includes(control) && !isList) return;
+    const value = isList ? (Array.from(element.options).find(option => !option.value) || {}).value : '';
+    if (!('value' in element) || value === undefined || element.value === value) return;
+    OriginFillDom.setNativeValue(element, value);
+    ['input', 'change'].forEach(type => element.dispatchEvent(new Event(type, { bubbles: true })));
+  }
+
+  // ─── Lists Filled One Entry at a Time ──────────────────────────
+
+  const NOTHING_SAVED = Object.freeze({
+    work: 'Your profile has no work experience — add it in Settings → Work Experience',
+    education: 'Your profile has no education — add it in Settings → Education',
+    skills: 'Your profile has no skills — add them in Settings → Skills'
+  });
+
+  const namesOf = (entries, separator = '; ') => entries.map(entry => entry.name).join(separator);
+  const shorten = (text) => (text.length > 60 ? `${text.slice(0, 57).trim()}…` : text);
+
+  /** What a list still needs, for a dry run. */
+  function planList({ list, required }, profile) {
+    const { shown, left, doubtful, others, open = [] } = list.site.compare(list, profile);
+    if (shown.length + left.length + doubtful.length + open.length === 0) return required ? { skip: { note: NOTHING_SAVED[list.section] } } : { ignore: true };
+    const todo = [...shown.filter(entry => entry.tile.isIncomplete), ...left];
+    const notes = [shown.length && `Already in the list: ${namesOf(shown)}`, doubtful.length && strangerNote(others, doubtful, shown)].filter(Boolean).join('; ');
+    if (todo.length === 0) return doubtful.length ? { skip: { note: notes } } : { ignore: true };
+    return { value: namesOf(todo), answerNote: notes };
+  }
+
+  /**
+   * An entry in the list that isn't in the profile may be one of its jobs in other words, read
+   * from a résumé: adding that job would double it.
+   */
+  function strangerNote(others, doubtful, shown = []) {
+    const [tile] = others.length ? others : shown.map(entry => entry.tile);
+    return `Not added: ${namesOf(doubtful)} — "${shorten(tile.title)}" in this list may be ${doubtful.length === 1 ? 'it' : 'one of them'} in other words. Add what's missing yourself`;
+  }
+
+  /**
+   * Bring a list of jobs, schools or skills up to date with the profile: open the form for each
+   * entry it's missing (or that lacks something), fill it, and keep it. An entry the form won't
+   * take as it is stays open for the person, and the ones after it wait.
+   * @param {Object} field - A field with control "entries"
+   * @param {Object} run - See fillInTurn()
+   */
+  async function fillList(field, run) {
+    const { list } = field;
+    const { site } = list;
+    const isSkills = list.section === 'skills';
+    if (site.lookInto) await site.lookInto(list, run.profile);
+    const { shown, left, doubtful, others, open = [] } = site.compare(list, run.profile);
+    const total = shown.length + left.length + doubtful.length + open.length;
+    const say = (status, value, note, { entry = null, element = list.add } = {}) => recordResult(
+      { field: field.label, fieldType: field.fieldType, status, value: maskSensitiveValue(value), note }, element, { section: list.section, index: entry ? entry.index : null });
+
+    if (total === 0) {
+      if (field.required) say(OriginFillStatus.SKIPPED, '—', NOTHING_SAVED[list.section]);
+      return;
+    }
+    if (site.isBusy(list)) {
+      say(OriginFillStatus.SKIPPED, '—', 'Another entry is open — keep it or cancel it, then autofill again');
+      return;
+    }
+    const incomplete = isSkills ? [] : shown.filter(entry => entry.tile.isIncomplete);
+    if (shown.length && isSkills) say(OriginFillStatus.SUCCESS, namesOf(shown, ', '), 'Already in the list', { element: shown[0].tile.el });
+    else shown.filter(entry => !incomplete.includes(entry)).forEach(entry => say(OriginFillStatus.SUCCESS, entry.name, 'Already in the list', { entry, element: entry.tile.el }));
+
+    const job = { field, list, run, say, several: total > 1, waiting: 0, notes: [] };
+    const fill = isSkills ? fillSkill : fillEntry;
+    let missing = left;
+    const form = site.formOf(list);
+    if (form) { // The person opened one
+      const isNew = site.isNew(list);
+      const entry = site.openedEntry(list, run.profile) || (isNew ? left[0] : null);
+      if (!entry) {
+        say(OriginFillStatus.SKIPPED, '—', isNew ? 'Everything in your profile is in this list already' : 'The entry you opened isn\'t in your profile');
+        return;
+      }
+      // A timeline doesn't show its entries now, so this one may be there already
+      job.isTheirs = true;
+      job.unsure = !isNew ? `Press "${site.saveText(list)}" to keep the changes`
+        : site.isTimeline(list) ? `Press "${site.addText(list)}" to keep it, unless it's in the list already` : '';
+      if (!await fill(job, entry, form)) return;
+      job.isTheirs = false;
+      job.unsure = '';
+      missing = left.filter(other => other.index !== entry.index);
+    }
+    if (doubtful.length) say(OriginFillStatus.SKIPPED, '—', strangerNote(others, doubtful, shown));
+
+    const added = [];
+    const unlisted = [];
+    const queue = [...incomplete, ...missing];
+    for (const [i, entry] of queue.entries()) {
+      if (_cancelRequested) break;
+      job.waiting = queue.length - i - 1;
+      const inList = incomplete.includes(entry) && tileNow(job, entry);
+      const opened = await site.open(list, inList || undefined);
+      if (!opened) {
+        notOpened(job, queue.slice(i), !!inList);
+        break;
+      }
+      const kept = await fill(job, entry, opened);
+      if (kept === null) unlisted.push(entry);
+      else if (kept) added.push(entry);
+      else break;
+    }
+    await finishList(job, added[added.length - 1] || open[open.length - 1]);
+    if (!isSkills || added.length + unlisted.length === 0) return;
+    if (unlisted.length) job.notes.push(`Not in the list: ${namesOf(unlisted, ', ')}`);
+    say(added.length === 0 ? OriginFillStatus.SKIPPED : job.notes.length ? OriginFillStatus.ATTENTION : OriginFillStatus.SUCCESS,
+      namesOf(added, ', ') || '—', job.notes.join('; '));
+  }
+
+  /** Say why an entry's boxes didn't come up, and which ones are left to add. */
+  function notOpened({ list, say }, waiting, isChange) {
+    const { site } = list;
+    const [entry] = waiting;
+    const problem = site.problemOf ? site.problemOf(list) : '';
+    if (isChange) say(OriginFillStatus.FAILED, entry.name, 'Something is missing in this entry — open it and fill that in', { entry });
+    else if (list.isFull) say(OriginFillStatus.SKIPPED, namesOf(waiting), 'The form takes no more entries here', { entry, element: list.box || list.add });
+    else say(OriginFillStatus.FAILED, entry.name, `Its form didn't open${problem ? ` (the page says "${problem}")` : ''} — press "${site.addText(list)}" yourself, then autofill again`, { entry });
+  }
+
+  /** Boxes that stay on show keep the last entry only when their button is pressed once more. */
+  async function finishList({ list, run, say }, entry) {
+    if (!list.site.finish || !entry || _cancelRequested) return;
+    const boxes = list.site.formOf(list) ? [] : list.blocks.flatMap(block => block.fields);
+    const empty = list.form ? [] : emptyBoxes(boxes, run.adapter);
+    if (empty.length) return;
+    const { saved, problem } = await list.site.finish(list);
+    if (!saved) say(OriginFillStatus.FAILED, entry.name, `Not added yet${problem ? `: the form says "${problem}"` : ''}. Press "${list.site.addText(list)}" when it's right`, { entry });
+  }
+
+  /** The boxes a form still needs filled before its entry can be kept. */
+  const emptyBoxes = (boxes, adapter) => boxes.filter(box => box.required && isEmpty(adapter.readValue(box)));
+  const labelsOf = (boxes) => [...new Set(boxes.map(box => box.label))].join(', ');
+
+  /** Leave an entry open for the person, saying what it needs and what comes after it. */
+  function leaveOpen({ list, say, waiting }, entry, why, { status = OriginFillStatus.SKIPPED, element } = {}) {
+    const { site } = list;
+    const rest = waiting ? `, then autofill again for the other ${waiting === 1 ? 'one' : waiting}` : '';
+    const button = site.saveText(list);
+    say(status, entry.name, `Not ${site.isNew(list) ? 'added' : 'saved'} yet: ${why}. ${button ? `Press "${button}" when it's right` : 'Fill it in'}${rest}`, { entry, element });
+    return false;
+  }
+
+  /**
+   * Fill the form of one job or school, and keep the entry when nothing it needs is missing.
+   * @returns {Promise<boolean>} Whether it's in the list now
+   */
+  async function fillEntry(job, entry, form) {
+    const { list, run, say, several, unsure, isTheirs } = job;
+    const { site } = list;
+    const { adapter, profile } = run;
+    const overwrite = run.overwrite || (!isTheirs && site.isNew(list)); // A new form only holds the site's defaults
+    const look = () => site.fieldsIn(list, form, profile)
+      .map(box => ({ ...box, section: list.section, index: entry.index, entryName: several ? entry.short : '' }));
+    const boxes = look();
+    if (site.isRightForm && !site.isRightForm(list, boxes)) {
+      await site.cancel(list);
+      say(OriginFillStatus.SKIPPED, entry.name, `"${site.addText(list)}" opened something OriginFill doesn't know — add this one yourself`, { entry });
+      return false;
+    }
+    await fillInTurn(boxes, look, { ...run, overwrite, isWanted: () => true });
+
+    if (!form.isConnected) return false; // Closed by the person
+    if (_cancelRequested) return leaveOpen(job, entry, 'you stopped the fill');
+    const now = look();
+    const empty = emptyBoxes(now, adapter);
+    const isKeptByButton = !!site.saveText(list);
+    if (empty.length && isKeptByButton) return leaveOpen(job, entry, `it needs ${labelsOf(empty)}`, { element: empty[0].element });
+    if (site.needsPerson && site.needsPerson(list)) return leaveOpen(job, entry, 'OriginFill doesn\'t know the button that keeps it');
+    if (unsure) {
+      say(OriginFillStatus.ATTENTION, entry.name, unsure, { entry });
+      return false;
+    }
+    return keepEntry(job, entry);
+  }
+
+  /**
+   * Fill the form of one skill and keep it.
+   * @returns {Promise<boolean|null>} Whether it's in the list now; null when the form only takes
+   *   skills from a list of its own and doesn't have this one
+   */
+  async function fillSkill(job, entry, form) {
+    const { field, list, run, notes, unsure } = job;
+    const { site } = list;
+    const { adapter } = run;
+    const profile = { ...run.profile, skills: [entry.name] };
+    const look = () => site.fieldsIn(list, form, profile);
+    const boxes = look();
+    boxes.forEach(box => run.handled && run.handled.add(box.element));
+    const box = boxes.find(b => b.fieldType === 'skills') || boxes.find(b => /^(skills|skillName|contentItemId)$/.test(b.element.name));
+    run.progress.total++;
+    run.step(`${field.label}: ${entry.name}`);
+    const outcome = box ? await processField({ ...box, fieldType: 'skills', confidence: 'high' }, profile, run) : null;
+
+    if (!form.isConnected) return false;
+    if (_cancelRequested) return leaveOpen(job, entry, 'you stopped the fill');
+    if (outcome && outcome.status === OriginFillStatus.SKIPPED && !unsure && await site.cancel(list)) return null;
+    if (!outcome || ![OriginFillStatus.SUCCESS, OriginFillStatus.ATTENTION].includes(outcome.status)) return leaveOpen(job, entry, (outcome && outcome.note) || 'its box wasn\'t recognised');
+    const empty = emptyBoxes(look(), adapter);
+    if (empty.length) return leaveOpen(job, entry, `it needs ${labelsOf(empty)}`, { element: empty[0].element });
+    if (unsure) return leaveOpen(job, entry, 'it was in the list before');
+    if (outcome.status === OriginFillStatus.ATTENTION) notes.push(`${entry.name}: ${outcome.note}`);
+    return keepEntry(job, entry);
+  }
+
+  /** The entry as its list shows it now. */
+  function tileNow({ list, run }, entry) {
+    const inList = list.site.compare(list, run.profile).shown.find(other => other.index === entry.index);
+    return inList ? inList.tile : null;
+  }
+
+  /** Press the entry's own button. Its boxes go away, so their rows point at the entry from then on. */
+  async function keepEntry(job, entry) {
+    const { list } = job;
+    const { saved, problem } = await list.site.save(list);
+    if (!saved) return leaveOpen(job, entry, problem ? `the form says "${problem}"` : 'the form didn\'t take it', { status: OriginFillStatus.FAILED });
+    const isTheirRow = (row, i) => row.key.endsWith(`|${list.section}|${entry.index}`) && !_resultElements[i].isConnected;
+    if (_currentResults.some(isTheirRow)) {
+      const tile = tileNow(job, entry);
+      _currentResults.forEach((row, i) => { if (isTheirRow(row, i)) _resultElements[i] = tile ? tile.el : list.box || list.add; });
+    }
+    return true;
   }
 
   // ─── "Other" → "Please specify" ────────────────────────────────
@@ -800,8 +1236,8 @@ var OriginFillFiller = (() => {
     for (const waitTime of retryDelays) {
       if (waitTime > 0) await delay(waitTime);
 
-      const fields = filterBySection(adapter.getFields({ profile }), section).filter(f => !f.ignore);
-      if (fields.some(f => f.fieldType || f.required || !decide(f, profile).ignore)) return fields;
+      const fields = filterBySection(fieldsOn(adapter, profile), section).filter(f => !f.ignore);
+      if (fields.some(f => f.fieldType || f.required || !decide(f, profile).ignore) || OriginFillTurns.isDone()) return fields;
     }
 
     return [];
@@ -852,7 +1288,7 @@ ${idx + 1}. tag=${input.tagName}
 
       const file = OriginFillDom.base64ToFile(response.resume);
       const result = await adapter.uploadFile(field, file);
-      return { success: result.success, note: result.note, fileName: response.resume.fileName };
+      return { ...result, fileName: response.resume.fileName };
 
     } catch (err) {
       OriginFillLogger.error('Resume upload failed:', err);
@@ -900,6 +1336,7 @@ ${idx + 1}. tag=${input.tagName}
       skippedCount,
       unrecognizedCount: _unrecognized,
       successRate,
+      turns: OriginFillTurns.describe(),
       results: clean,
       successResults: clean.filter(r => r.status === OriginFillStatus.SUCCESS),
       attentionResults: clean.filter(r => r.status === OriginFillStatus.ATTENTION),
@@ -1240,6 +1677,7 @@ ${idx + 1}. tag=${input.tagName}
     getCurrentResults,
     getLastReport,
     refillFields,
+    fillTurn,
     describeFields,
     isNewForm,
     markVisited,

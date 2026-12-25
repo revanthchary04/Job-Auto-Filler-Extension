@@ -50,6 +50,15 @@ describe('dates', () => {
     expect(write('placeholder="DD/MM/YYYY"', '2024')).toEqual({ text: '01/01/2024', note: expect.stringMatching(/no day or month|no month or day/) });
   });
 
+  it('takes the last day of the month for the end of a job or course', () => {
+    const [thisMonth, today] = [new Date().toISOString().slice(0, 7), new Date().getDate()];
+    expect(write('type="date"', '06/2024', { ends: true })).toEqual({ text: '2024-06-30', note: expect.stringMatching(/no day/) });
+    expect(write('type="date"', '02/2024', { ends: true }).text).toBe('2024-02-29');
+    expect(write('type="date"', '2024-06-15', { ends: true })).toEqual({ text: '2024-06-15', note: '' });
+    expect(Formats.lastDayOf(2023, 2)).toBe(28);
+    expect(Formats.lastDayOf(...thisMonth.split('-').map(Number))).toBe(today); // Not a day that is still to come
+  });
+
   it('writes one part of a date', () => {
     expect(write('', '2024-06-15', { part: 'month' }).text).toBe('06');
     expect(write('', '2024-06-15', { part: 'year' }).text).toBe('2024');
@@ -79,6 +88,8 @@ describe('numbers', () => {
     ['$85k', 'Desired salary (USD)', '85000'],
     ['30 days', 'Notice period (in days)', '30'],
     ['30 days', 'Notice period in months', '1'],
+    ['3 years', 'Total experience (in months)', '36'],
+    ['18 months', 'Total experience in years', '1.5'],
     ['2 months', 'Notice period (days)', '60'],
     ['8.6', 'CGPA', '8.6'],
     ['8.6/10', 'CGPA', '8.6'],
@@ -108,11 +119,11 @@ describe('phone numbers', () => {
 
   it.each([
     ['type="tel"', '+91 98765 43210', { dialCode: '+91' }, '+91 98765 43210'],
-    ['type="tel"', '+91 98765 43210', { dialCode: '+91', hasCodeList: true }, '98765 43210'],
+    ['type="tel"', '+91 98765 43210', { dialCode: '+91', hasCodeList: true }, '9876543210'],
     ['type="tel" maxlength="10"', '+91 98765 43210', { dialCode: '+91' }, '9876543210'],
     ['type="tel" placeholder="9876543210"', '+91 98765 43210', { dialCode: '+91' }, '9876543210'],
     ['type="number"', '+1 (555) 123-4567', { dialCode: '+1' }, '5551234567'],
-    ['type="tel"', '+1 (555) 123-4567', { dialCode: '+1', hasCodeList: true }, '(555) 123-4567'],
+    ['type="tel"', '+1 (555) 123-4567', { dialCode: '+1', hasCodeList: true }, '5551234567'],
     ['type="tel"', '+919876543210', { dialCode: '+91', label: 'Mobile (10 digits)' }, '9876543210'],
     ['type="tel"', '98765 43210', { dialCode: '+91' }, '98765 43210']
   ])('<input %s> with %s %j → %s', (attributes, phone, context, expected) => expect(first(attributes, phone, context)).toBe(expected));

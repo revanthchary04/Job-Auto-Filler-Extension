@@ -149,3 +149,67 @@ describe('Preferred locations, in order', () => {
     expect(OriginFillFieldMapper.classifyText({ label: 'Current City' }).fieldType).toBe('city');
   });
 });
+
+describe('counted from your profile', () => {
+  const jobs = [
+    { company: 'Numpy Labs', jobTitle: 'Software Engineer', startDate: '2024-07', isCurrent: true },
+    { company: 'Numpy Labs', jobTitle: 'Software Intern', startDate: '2024-01', endDate: '2024-06' },
+    { company: 'Acme Analytics', jobTitle: 'Analyst', startDate: '2021-01', endDate: '2023-12' }
+  ];
+  const profile = { workExperience: jobs, education: [{ institution: 'Osmania University', degree: 'MCA' }, { institution: 'Sri Chaitanya', degree: 'BCA' }] };
+  const answer = (question, from = profile) => (OriginFillFAQ.find(from, question) || {}).answer;
+
+  test.each([
+    ['How many companies have you worked for?', '2'],
+    ['Total number of companies worked with so far', '2'],
+    ['Number of previous employers', '2'],
+    ['How many jobs have you had?', '3'],
+    ['Number of work experiences', '3'],
+    ['How many degrees do you have?', '2'],
+    ['How many qualifications would you like to add?', '2']
+  ])('%s → %s', (question, expected) => expect(answer(question)).toBe(expected));
+
+  test.each([
+    'How many companies have you worked for in the last 5 years?', // Which of them count?
+    'How many companies have you applied to?',
+    'How many jobs did you interview for?',
+    'How many employees does your company have?',
+    'Number of dependents'
+  ])('not %s', question => expect(answer(question)).toBeFalsy());
+
+  it('says nothing about an empty profile', () => {
+    expect(answer('How many companies have you worked for?', {})).toBeFalsy();
+    expect(answer('How many degrees do you have?', {})).toBeFalsy();
+  });
+});
+
+describe('Questions of Indian application forms', () => {
+  test.each([
+    ['What is your monthly in-hand salary?', 'inHandSalary'],
+    ['Net salary per month', 'inHandSalary'],
+    ['Current take home salary', 'inHandSalary'],
+    ['Do you have UAN/EPF Account number?', 'pfAccount'],
+    ['Do you have an active PF account?', 'pfAccount'],
+    ['Do you have a Diploma / Certificate in a Foreign Language course?', 'foreignLanguageCourse'],
+    ['Father\'s Name', 'parentName'],
+    ['Name of your father', 'parentName'],
+    ['Mother\'s Name', 'motherName'],
+    ['Please list Indian languages you can understand and speak.', 'languages']
+  ])('%s → %s', (question, id) => expect(idFor(question)).toBe(id));
+
+  test.each([
+    ['Expected take home salary', 'inHandSalary'], ['Annual net salary', 'inHandSalary'], ['Mother\'s maiden name', 'motherName'], ['UAN number', 'pfAccount'],
+    ['Father\'s occupation', 'parentName'], ['Foreign languages', 'foreignLanguageCourse']
+  ])('%s is not %s', (question, id) => expect(idFor(question)).not.toBe(id));
+
+  it('"Work Experience Details" is a question only with Yes and No beside it', () => {
+    const asks = (options) => OriginFillFAQ.match('Work Experience Details', '', options);
+    expect((asks({ control: 'select', polar: true }) || {}).id).toBe('hasExperience');
+    expect(asks({ control: 'text' })).toBeNull();
+  });
+
+  it('names Indian languages when only those are asked for', () => {
+    const { answer } = OriginFillFAQ.find({ faq: { languages: 'English, Hindi, Telugu, German' } }, 'Please list Indian languages you can understand and speak.');
+    expect(answer).toBe('Hindi, Telugu');
+  });
+});

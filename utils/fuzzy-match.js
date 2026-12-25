@@ -526,18 +526,21 @@ var OriginFillFuzzyMatch = (() => {
         const inCountry = countries.length > 0 && rest.some(item => isName(item, countries, REGION_TYPES.country));
         const namesOtherCountry = !inCountry && countries.length > 0 && rest.length > 0 && OriginFillQuestions.countriesIn(rest.join(', ')).length > 0;
         const unknown = rest.filter(item => !wordsOf(item).every(isCode)).length;
-        // 4: place confirmed · 2: only the city is named · 1: something else is named
+        // 4, 3: place confirmed · 2: only the city is named · 1: something else is named
         const level = namesOtherCountry ? 0 : inState ? 4 : inCountry && (states.length === 0 || unknown <= 1) ? 3 : unknown === 0 && rest.length === 0 ? 2 : unknown === 0 ? 1.5 : 1;
         if (level === 0) continue;
         if (!best || level > best.level) {
-          best = { option, level };
+          // "Hyderabad, Telangana, India" is your city, your state and your country, nothing else
+          const whole = level >= 3 && rest.every(item => isName(item, states, REGION_TYPES.state) || isName(item, countries, REGION_TYPES.country));
+          best = { option, level, whole };
           rivals = 0;
         } else if (level === best.level && !isSameText(option.text, best.option.text)) rivals++;
       }
       if (!best) continue;
       // Another state of the same country, or an unknown one: certain only when nothing else fits
       if (best.level <= 1 && (states.length > 0 && options.length > 1 && rivals > 0)) return null;
-      return { ...best.option, confidence: best.level >= 2 && rivals === 0 ? (isSameText(best.option.text, city) ? 'exact' : 'high') : 'medium' };
+      if (best.level < 2 || rivals > 0) return { ...best.option, confidence: 'medium' };
+      return { ...best.option, confidence: isSameText(best.option.text, city) || best.whole ? 'exact' : 'high' };
     }
 
     if (place.whole) {
@@ -600,6 +603,38 @@ var OriginFillFuzzyMatch = (() => {
     return found ? found[0] : null;
   }
 
+  // What follows the "B." or "M." of a degree's short name
+  const DEGREE_SUBJECTS = Object.freeze({
+    tech: 'Technology', e: 'Engineering', eng: 'Engineering', engg: 'Engineering', s: 'Science', sc: 'Science', a: 'Arts', com: 'Commerce',
+    ba: 'Business Administration', ca: 'Computer Applications', arch: 'Architecture', ed: 'Education', pharm: 'Pharmacy', des: 'Design',
+    fa: 'Fine Arts', pa: 'Public Administration', ph: 'Public Health', sw: 'Social Work', phil: 'Philosophy'
+  });
+  const DEGREE_SHORTHANDS = Object.freeze({
+    phd: 'Doctor of Philosophy', dphil: 'Doctor of Philosophy', llb: 'Bachelor of Laws', llm: 'Master of Laws', md: 'Doctor of Medicine', edd: 'Doctor of Education'
+  });
+
+  /**
+   * A degree's full name: "B.Tech", "BTech in CSE" and "Bachelors of Technology" are all
+   * "Bachelor of Technology".
+   * @param {string} text
+   * @param {boolean} [whole=false] - Read all of it: "Bachelor of Science in Nursing" is a degree of
+   *   its own then, and "BTech in CSE" isn't one
+   * @returns {string|null}
+   */
+  function degreeName(text, whole = false) {
+    const said = String(text || '').replace(/[’'.]/g, '').replace(/\s+/g, ' ').trim();
+    const read = (name) => {
+      const written = name.match(/^(bachelor|master|doctor)s?(?: degree)? (?:of|in) ([a-z][a-z &]*)$/i);
+      if (written) return `${written[1]} of ${written[2]}`.toLowerCase().replace(/\b(?!(?:of|and|in)\b)[a-z]/g, letter => letter.toUpperCase());
+      const short = name.replace(/[^a-z]/gi, '').toLowerCase();
+      const subject = /^[bm]/.test(short) && DEGREE_SUBJECTS[short.slice(1)];
+      return subject ? `${short[0] === 'b' ? 'Bachelor' : 'Master'} of ${subject}` : DEGREE_SHORTHANDS[short] || null;
+    };
+    if (whole) return read(said);
+    const [first, second] = said.split(/\s+in\s+|\s*[(,/–—]\s*|\s+-\s+/i);
+    return read(first) || (/^(bachelor|master)s?(?: degree)?$/i.test(first) && second ? read(`${first} of ${second}`) : null);
+  }
+
   /**
    * A degree: written another way ("BTech / BE", "Bachelor of Technology (B.Tech)"), or the
    * list's name for its level ("Bachelor's degree or equivalent"). Never another level.
@@ -607,8 +642,14 @@ var OriginFillFuzzyMatch = (() => {
   function pickDegree(options, values) {
     const key = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const level = degreeLevel(values[0]);
+    const name = degreeName(values[0]);
     const sameLevel = options.filter(o => !level || !degreeLevel(o.text) || degreeLevel(o.text) === level || itemsOf(o.text).some(item => degreeLevel(item) === level));
 
+    const written = sameLevel.find(o => isSameText(o.text, values[0]));
+    if (written) return { ...written, confidence: 'exact' };
+    // "BT - Bachelor of Technology"
+    const own = name ? sameLevel.filter(o => itemsOf(o.text).some(item => degreeName(item, true) === name)) : [];
+    if (own.length) return { ...own.sort((a, b) => itemsOf(a.text).length - itemsOf(b.text).length)[0], confidence: 'exact' };
     for (const value of values) {
       const exact = sameLevel.find(o => isSameText(o.text, value));
       if (exact) return { ...exact, confidence: 'exact' };
@@ -619,8 +660,8 @@ var OriginFillFuzzyMatch = (() => {
 
     const general = sameLevel.filter(o => degreeLevel(o.text) === level && LEVEL_ONLY.test(o.text));
     if (general.length) return { ...general[0], confidence: 'high' };
-    const own = meaningOf(values[0]).words;
-    const best = sameLevel.filter(o => degreeLevel(o.text) === level && own.length > 1 && own.every(w => meaningOf(o.text).words.some(h => isSameWord(w, h))));
+    const words = meaningOf(values[0]).words;
+    const best = sameLevel.filter(o => degreeLevel(o.text) === level && words.length > 1 && words.every(w => meaningOf(o.text).words.some(h => isSameWord(w, h))));
     return best.length === 1 ? { ...best[0], confidence: 'medium' } : null;
   }
 
@@ -805,6 +846,7 @@ var OriginFillFuzzyMatch = (() => {
     isSameCity: (a, b) => cityNames(String(a || '')).some(name => isSameText(name, b)),
     cityNames,
     degreeLevel,
+    degreeName,
     readAmount,
     levenshteinDistance,
     normalize
